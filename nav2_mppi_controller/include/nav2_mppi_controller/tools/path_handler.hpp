@@ -42,6 +42,20 @@ using PathIterator = std::vector<geometry_msgs::msg::PoseStamped>::iterator;
 using PathRange = std::pair<PathIterator, PathIterator>;
 
 /**
+ * @brief Geometry of one cusp hand-off check, as isWithinInversionTolerances() computed it.
+ * Shared with the fail-fast detector and the [HANDOFF_*] log lines so they read the same gate.
+ */
+struct HandoffCheck
+{
+  double distance{std::numeric_limits<double>::infinity()};  // robot -> cusp, m
+  double yaw_error{0.0};       // |robot yaw - cusp yaw|, rad
+  double along{0.0};           // along-track distance still to go, m (negative = past)
+  double cross{0.0};           // |sideways offset| from the cusp's travel line, m
+  double active_xy_tol{0.0};   // XY gate that applied this cycle, m
+  const char * gate{"normal"};  // which gate: normal / exhausted / micro
+};
+
+/**
  * @class mppi::PathHandler
  * @brief Manager of incoming reference paths for transformation and processing
  */
@@ -156,7 +170,27 @@ protected:
   bool isWithinInversionTolerances(
     const geometry_msgs::msg::PoseStamped & robot_pose,
     bool * handoff_blocked_by_along_track = nullptr,
-    double * along_track_remaining = nullptr) const;
+    double * along_track_remaining = nullptr,
+    HandoffCheck * check = nullptr) const;
+
+  /**
+    * @brief Fail-fast (default off): throw nav2_core::InvalidPath when the robot has consumed the
+    * pre-cusp segment, is outside the active XY gate, and has stopped closing on the cusp.
+    * Called once per control cycle from transformPath() after a hand-off check that did not pass.
+    */
+  void checkHandoffFailFast(
+    const geometry_msgs::msg::PoseStamped & global_pose, const HandoffCheck & check,
+    bool consumed);
+
+  /** @brief Clear the fail-fast miss state (timer, best and first distance). */
+  void resetFailFastState();
+
+  /** @brief Remember the segment's entry pose for the [HANDOFF_*] log lines. */
+  void setSegmentEntry(const geometry_msgs::msg::PoseStamped & global_pose);
+
+  /** @brief Log every cusp of the current global plan ([CUSP_PLAN]). */
+  void logCuspPlan() const;
+
 
   /**
    * @brief Check whether ghost extension should be activated for the current path segment
@@ -298,6 +332,26 @@ protected:
   double stranded_handoff_radius_{0.0};
   int stranded_handoff_cycles_{20};
   unsigned int stranded_cycles_{0u};
+  // Hand-off fail-fast (scratch/cusp_fail_fast/PLAN.md). All GENERIC. Default off; when on, the
+  // values must be set explicitly in config. The C++ defaults only make the off state compile.
+  bool handoff_fail_fast_enabled_{false};
+  double handoff_fail_fast_window_s_{0.5};      // s without a qualifying improvement -> fire
+  double handoff_fail_fast_min_closing_{0.005};  // m an improvement must beat the best distance by
+  double handoff_fail_fast_max_s_{2.0};          // s hard cap on one eligible miss
+  bool ff_active_{false};
+  rclcpp::Time ff_start_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time ff_last_improvement_{0, 0, RCL_ROS_TIME};
+  double ff_first_distance_{0.0};
+  double ff_best_distance_{0.0};
+  // Per-segment bookkeeping for the [HANDOFF_OK] / [HANDOFF_FAIL_FAST] lines.
+  bool need_segment_entry_{true};
+  bool has_segment_entry_{false};
+  double segment_entry_x_{0.0};
+  double segment_entry_y_{0.0};
+  double segment_entry_yaw_{0.0};
+  unsigned int cusp_index_{1u};  // 1-based index of the active cusp within the received plan
+  bool has_in_gate_since_{false};
+  rclcpp::Time in_gate_since_{0, 0, RCL_ROS_TIME};
   bool enforce_path_inversion_{false};
   unsigned int inversion_locale_{0u};
   bool terminal_stub_aligned_{false};

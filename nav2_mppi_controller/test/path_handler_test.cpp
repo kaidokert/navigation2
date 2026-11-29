@@ -123,6 +123,35 @@ public:
   {
     handoff_escape_after_cycles_ = cycles;
   }
+
+  // Replace the node clock with a ROS-time clock whose time the test sets (fail-fast timer).
+  void setTestTime(double seconds)
+  {
+    if (!test_clock_) {
+      test_clock_ = std::make_shared<rclcpp::Clock>(RCL_ROS_TIME);
+      rcl_ret_t ret = rcl_enable_ros_time_override(test_clock_->get_clock_handle());
+      ASSERT_EQ(ret, RCL_RET_OK);
+      clock_ = test_clock_;
+    }
+    rcl_ret_t ret = rcl_set_ros_time_override(
+      test_clock_->get_clock_handle(),
+      static_cast<rcl_time_point_value_t>(std::llround(seconds * 1e9)));
+    ASSERT_EQ(ret, RCL_RET_OK);
+  }
+
+  void checkHandoffFailFastWrapper(
+    const geometry_msgs::msg::PoseStamped & pose, const HandoffCheck & check, bool consumed)
+  {
+    checkHandoffFailFast(pose, check, consumed);
+  }
+
+  bool isWithinInversionTolerancesCheck(
+    const geometry_msgs::msg::PoseStamped & robot_pose, HandoffCheck & check)
+  {
+    return isWithinInversionTolerances(robot_pose, nullptr, nullptr, &check);
+  }
+
+  rclcpp::Clock::SharedPtr test_clock_;
 };
 
 // Helper: robot pose at (x, y) with the given yaw
@@ -1783,5 +1812,263 @@ TEST(PathHandlerTests, StrandedHandoffFiresOnlyInsideRadiusAfterCycles)
     handler->transformPath(makeYawPose(1.0, 0.75, 0.0, "odom"));
     handler->transformPath(makeYawPose(1.0, 0.75, 0.0, "odom"));
     EXPECT_EQ(handler->getInversionLocale(), locale);
+  }
+}
+
+// Hand-off fail-fast (scratch/cusp_fail_fast/PLAN.md): forward segment along y = 0.5 to the cusp
+// at (1.0, 0.5), then a reverse segment. Robot poses beside the cusp have consumed the segment.
+namespace
+{
+nav_msgs::msg::Path makeFailFastPath(double x_shift = 0.0)
+{
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (int i = 0; i <= 8; ++i) {
+    path.poses.push_back(makeYawPose(0.2 + 0.1 * i + x_shift, 0.5, 0.0));
+  }
+  for (int i = 1; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(1.0 - 0.1 * i + x_shift, 0.5, 0.0));
+  }
+  return path;
+}
+
+struct FailFastSetup
+{
+  std::unique_ptr<PathHandlerWrapper> handler;
+  std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node;
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros;
+  std::shared_ptr<ParametersHandler> param_handler;
+};
+
+FailFastSetup makeFailFastHandler(
+  const std::string & node_name, bool enabled, double window_s = 0.5,
+  double min_closing = 0.005, double max_s = 2.0, double stranded_radius = 0.0,
+  double gate = 0.10)
+{
+  FailFastSetup s;
+  s.handler = std::make_unique<PathHandlerWrapper>();
+  s.node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(node_name);
+  s.node->declare_parameter("dummy.prune_distance", rclcpp::ParameterValue(1.5));
+  s.node->declare_parameter("dummy.max_robot_pose_search_dist", rclcpp::ParameterValue(99999.9));
+  s.node->declare_parameter("dummy.enforce_path_inversion", rclcpp::ParameterValue(true));
+  s.node->declare_parameter("dummy.inversion_xy_tolerance", rclcpp::ParameterValue(gate));
+  s.node->declare_parameter("dummy.inversion_yaw_tolerance", rclcpp::ParameterValue(0.09));
+  s.node->declare_parameter("dummy.exhausted_cusp_xy_tolerance", rclcpp::ParameterValue(gate));
+  s.node->declare_parameter("dummy.min_inversion_horizon", rclcpp::ParameterValue(0.0));
+  s.node->declare_parameter(
+    "dummy.stranded_handoff_radius", rclcpp::ParameterValue(stranded_radius));
+  s.node->declare_parameter("dummy.stranded_handoff_cycles", rclcpp::ParameterValue(3));
+  s.node->declare_parameter("dummy.handoff_fail_fast_enabled", rclcpp::ParameterValue(enabled));
+  s.node->declare_parameter("dummy.handoff_fail_fast_window_s", rclcpp::ParameterValue(window_s));
+  s.node->declare_parameter(
+    "dummy.handoff_fail_fast_min_closing", rclcpp::ParameterValue(min_closing));
+  s.node->declare_parameter("dummy.handoff_fail_fast_max_s", rclcpp::ParameterValue(max_s));
+  s.costmap_ros = makeConfiguredCostmapRos();
+  s.param_handler = std::make_shared<ParametersHandler>(s.node);
+  s.handler->initialize(
+    s.node, "dummy", s.costmap_ros, s.costmap_ros->getTfBuffer(), s.param_handler.get());
+  publishIdentityTf(s.node, s.costmap_ros->getTfBuffer());
+  s.handler->setTestTime(100.0);
+  s.handler->setPath(makeFailFastPath());
+  return s;
+}
+
+// One control tick at time t with the robot at (x, y, yaw).
+void tick(PathHandlerWrapper & h, double t, double x, double y, double yaw = 0.0)
+{
+  h.setTestTime(100.0 + t);
+  h.transformPath(makeYawPose(x, y, yaw, "odom"));
+}
+}  // namespace
+
+// Disabled (default): a robot stranded 15 cm beside the cusp is left alone, as today.
+TEST(PathHandlerFailFastTests, DisabledNeverThrows)
+{
+  auto s = makeFailFastHandler("ff_disabled_node", false);
+  const unsigned int locale = s.handler->getInversionLocale();
+  ASSERT_EQ(locale, 9u);
+  for (int i = 0; i <= 50; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.1 * i, 1.0, 0.65));
+  }
+  EXPECT_EQ(s.handler->getInversionLocale(), locale);
+}
+
+// Enabled, no closing: fires one window (0.5 s) after the miss began, not one tick before.
+TEST(PathHandlerFailFastTests, FiresOneWindowAfterLastImprovement)
+{
+  auto s = makeFailFastHandler("ff_timing_node", true);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.65)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 0.50, 1.0, 0.65), nav2_core::InvalidPath);
+}
+
+// Closing faster than min_closing / window (5 mm / 0.5 s = 1 cm/s): 2 cm/s for 1.5 s, no throw.
+TEST(PathHandlerFailFastTests, CreepAboveMinimumSpeedIsNotAborted)
+{
+  auto s = makeFailFastHandler("ff_creep_fast_node", true);
+  for (int i = 0; i <= 30; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.70 - 0.001 * i)) << "tick " << i;
+  }
+}
+
+// A slow approach with 3-tick pose holds (seen in the controller logs): 4 mm every 4th tick
+// (2 cm/s on average) for 1.5 s, no throw.
+TEST(PathHandlerFailFastTests, PoseHoldsInsideSlowApproachAreNotAborted)
+{
+  auto s = makeFailFastHandler("ff_hold_node", true);
+  double y = 0.70;
+  for (int i = 0; i <= 30; ++i) {
+    if (i > 0 && i % 4 == 0) {
+      y -= 0.004;
+    }
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, y)) << "tick " << i;
+  }
+}
+
+// Closing slower than the minimum speed (1 mm per 0.2 s = 0.5 cm/s): this is aborted, by design,
+// one window after the last qualifying improvement (none yet at 0.5 s).
+TEST(PathHandlerFailFastTests, CreepBelowMinimumSpeedIsAborted)
+{
+  auto s = makeFailFastHandler("ff_creep_slow_node", true);
+  for (int i = 0; i < 10; ++i) {
+    const double t = 0.05 * i;
+    EXPECT_NO_THROW(tick(*s.handler, t, 1.0, 0.70 - 0.005 * t)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 0.50, 1.0, 0.70 - 0.005 * 0.50), nav2_core::InvalidPath);
+}
+
+// A robot that keeps just qualifying is still aborted at the hard cap.
+TEST(PathHandlerFailFastTests, HardCapAbortsAQualifyingCreep)
+{
+  auto s = makeFailFastHandler("ff_cap_node", true, 0.5, 0.005, 1.0);
+  for (int i = 0; i < 20; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.70 - 0.001 * i)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 1.0, 1.0, 0.70 - 0.020), nav2_core::InvalidPath);
+}
+
+// After a throw, a replan whose first cusp is the same one (same_active_cusp keeps other state)
+// starts with a fresh timer: no abort on its first tick, and a full window before the next one.
+TEST(PathHandlerFailFastTests, ReplanAfterAbortStartsFreshTimer)
+{
+  auto s = makeFailFastHandler("ff_replan_node", true);
+  for (int i = 0; i < 10; ++i) {
+    tick(*s.handler, 0.05 * i, 1.0, 0.65);
+  }
+  EXPECT_THROW(tick(*s.handler, 0.50, 1.0, 0.65), nav2_core::InvalidPath);
+  s.handler->setPath(makeFailFastPath());  // same cusp
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.55 + 0.05 * i, 1.0, 0.65)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 1.05, 1.0, 0.65), nav2_core::InvalidPath);
+}
+
+// Inside the XY gate but blocked on yaw (exhausted yaw relaxation's case): never a fail-fast.
+TEST(PathHandlerFailFastTests, YawBlockInsideXyGateIsNotAMiss)
+{
+  auto s = makeFailFastHandler("ff_yaw_node", true);
+  const unsigned int locale = s.handler->getInversionLocale();
+  for (int i = 0; i <= 60; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.55, 1.2)) << "tick " << i;
+  }
+  EXPECT_EQ(s.handler->getInversionLocale(), locale);  // still blocked, still not aborted
+}
+
+// No cusp left (final segment): nothing for fail-fast to judge.
+TEST(PathHandlerFailFastTests, NoCuspLeftNeverThrows)
+{
+  auto s = makeFailFastHandler("ff_nocusp_node", true);
+  nav_msgs::msg::Path straight;
+  straight.header.frame_id = "map";
+  for (int i = 0; i <= 8; ++i) {
+    straight.poses.push_back(makeYawPose(0.2 + 0.1 * i, 0.5, 0.0));
+  }
+  s.handler->setPath(straight);
+  ASSERT_EQ(s.handler->getInversionLocale(), 0u);
+  for (int i = 0; i <= 60; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.65)) << "tick " << i;
+  }
+}
+
+// Stranded handoff enabled: it owns misses inside its radius (hands off, no throw); fail-fast
+// fires only beyond the radius.
+TEST(PathHandlerFailFastTests, StrandedRadiusTakesPrecedence)
+{
+  {
+    auto s = makeFailFastHandler("ff_stranded_in_node", true, 0.5, 0.005, 2.0, 0.20);
+    // Ticks 0.6 s apart: the fail-fast window (0.5 s) has run out by the 2nd tick, before the
+    // stranded handoff's 3rd cycle, so only the stranded radius keeps fail-fast out.
+    EXPECT_NO_THROW(tick(*s.handler, 0.0, 1.0, 0.65));
+    EXPECT_NO_THROW(tick(*s.handler, 0.6, 1.0, 0.65));
+    EXPECT_NO_THROW(tick(*s.handler, 1.2, 1.0, 0.65));
+    EXPECT_EQ(s.handler->getInversionLocale(), 0u);  // stranded handed off on the 3rd cycle
+  }
+  {
+    auto s = makeFailFastHandler("ff_stranded_out_node", true, 0.5, 0.005, 2.0, 0.20);
+    for (int i = 0; i < 10; ++i) {
+      EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.75)) << "tick " << i;
+    }
+    EXPECT_THROW(tick(*s.handler, 0.50, 1.0, 0.75), nav2_core::InvalidPath);
+  }
+}
+
+// A new path with a different cusp, and a failed pose transform, each restart the miss timer.
+TEST(PathHandlerFailFastTests, NewCuspAndTransformFailureResetTimer)
+{
+  {
+    auto s = makeFailFastHandler("ff_reset_path_node", true);
+    for (int i = 0; i < 9; ++i) {
+      tick(*s.handler, 0.05 * i, 1.0, 0.65);
+    }
+    s.handler->setPath(makeFailFastPath(0.2));  // cusp moves to (1.2, 0.5)
+    for (int i = 0; i < 10; ++i) {
+      EXPECT_NO_THROW(tick(*s.handler, 0.45 + 0.05 * i, 1.2, 0.65)) << "tick " << i;
+    }
+    EXPECT_THROW(tick(*s.handler, 0.95, 1.2, 0.65), nav2_core::InvalidPath);
+  }
+  {
+    auto s = makeFailFastHandler("ff_reset_tf_node", true);
+    for (int i = 0; i < 9; ++i) {
+      tick(*s.handler, 0.05 * i, 1.0, 0.65);
+    }
+    // Make transformToGlobalPlanFrame() throw (empty segment), then restore the segment.
+    const nav_msgs::msg::Path consumed = s.handler->getInvertedPath();
+    s.handler->setGlobalPlanUpToInversion(nav_msgs::msg::Path());
+    s.handler->setTestTime(100.45);
+    EXPECT_THROW(
+      s.handler->transformPath(makeYawPose(1.0, 0.65, 0.0, "odom")), nav2_core::InvalidPath);
+    s.handler->setGlobalPlanUpToInversion(consumed);
+    for (int i = 0; i < 10; ++i) {
+      EXPECT_NO_THROW(tick(*s.handler, 0.50 + 0.05 * i, 1.0, 0.65)) << "tick " << i;
+    }
+    EXPECT_THROW(tick(*s.handler, 1.00, 1.0, 0.65), nav2_core::InvalidPath);
+  }
+}
+
+// The hand-off geometry the log lines print: along / sideways against a hand-computed pose.
+TEST(PathHandlerFailFastTests, HandoffCheckFieldsMatchHandComputedPose)
+{
+  auto s = makeFailFastHandler("ff_fields_node", true);
+  // Forward segment, cusp at (1.0, 0.5) heading +x. Robot at (0.95, 0.53): 5 cm to go, 3 cm left.
+  HandoffCheck check;
+  s.handler->isWithinInversionTolerancesCheck(makeYawPose(0.95, 0.53, 0.0), check);
+  EXPECT_NEAR(check.along, 0.05, 1e-6);
+  EXPECT_NEAR(check.cross, 0.03, 1e-6);
+  EXPECT_NEAR(check.distance, std::hypot(0.05, 0.03), 1e-6);
+  EXPECT_NEAR(check.yaw_error, 0.0, 1e-6);
+  EXPECT_NEAR(check.active_xy_tol, 0.10, 1e-6);
+  EXPECT_STREQ(check.gate, "normal");
+}
+
+// A bare handler (no initialize, no clock) never fires and never crashes.
+TEST(PathHandlerFailFastTests, NoClockNeverThrows)
+{
+  PathHandlerWrapper handler;
+  HandoffCheck check;
+  check.distance = 0.5;
+  check.active_xy_tol = 0.1;
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_NO_THROW(handler.checkHandoffFailFastWrapper(makeYawPose(0.0, 0.0, 0.0), check, true));
   }
 }

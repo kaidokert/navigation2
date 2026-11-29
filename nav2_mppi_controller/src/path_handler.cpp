@@ -16,7 +16,9 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdio>
 #include <limits>
+#include <string>
 
 #include "nav2_mppi_controller/tools/path_handler.hpp"
 #include "nav2_mppi_controller/tools/utils.hpp"
@@ -76,6 +78,11 @@ void PathHandler::initialize(
     getParam(stranded_handoff_radius_, "stranded_handoff_radius", 0.0);
     getParam(stranded_handoff_cycles_, "stranded_handoff_cycles", 20);
     stranded_handoff_cycles_ = std::max(stranded_handoff_cycles_, 1);
+    // Hand-off fail-fast (GENERIC, default off). When enabled, set all three values in config.
+    getParam(handoff_fail_fast_enabled_, "handoff_fail_fast_enabled", false);
+    getParam(handoff_fail_fast_window_s_, "handoff_fail_fast_window_s", 0.5);
+    getParam(handoff_fail_fast_min_closing_, "handoff_fail_fast_min_closing", 0.005);
+    getParam(handoff_fail_fast_max_s_, "handoff_fail_fast_max_s", 2.0);
     handoff_yaw_relax_per_cycle_ = std::max(handoff_yaw_relax_per_cycle_, 0.0);
     handoff_yaw_relax_cap_ = std::max(
       handoff_yaw_relax_cap_, static_cast<double>(inversion_yaw_tolerance_));
@@ -212,7 +219,12 @@ nav_msgs::msg::Path PathHandler::transformPath(
     global_pose = transformToGlobalPlanFrame(robot_pose);
   } catch (...) {
     stranded_cycles_ = 0u;  // a failed cycle breaks the consecutive stranded count
+    resetFailFastState();   // likewise for the fail-fast miss timer
     throw;
+  }
+  if (need_segment_entry_) {
+    // setPath() has no robot pose: the first segment's entry pose is the first one seen here.
+    setSegmentEntry(global_pose);
   }
   auto [transformed_plan, lower_bound] = getGlobalPlanConsideringBoundsInCostmapFrame(global_pose);
 
@@ -245,9 +257,56 @@ nav_msgs::msg::Path PathHandler::transformPath(
     } else {
       stranded_cycles_ = 0u;
     }
-    if (stranded_handoff || isWithinInversionTolerances(
-        global_pose, &handoff_blocked_by_along_track, &along_track_remaining))
-    {
+    HandoffCheck check;
+    const bool handed_off = stranded_handoff || isWithinInversionTolerances(
+      global_pose, &handoff_blocked_by_along_track, &along_track_remaining, &check);
+    if (!handed_off) {
+      // Time the robot has spent inside the active XY gate without handing off (log field).
+      if (check.distance <= check.active_xy_tol) {
+        if (!has_in_gate_since_ && clock_) {
+          in_gate_since_ = clock_->now();
+          has_in_gate_since_ = true;
+        }
+      } else {
+        has_in_gate_since_ = false;
+      }
+      if (handoff_fail_fast_enabled_) {
+        // Same consumed test as the stranded handoff. Inside an enabled stranded radius the
+        // stranded handoff owns the miss, so fail-fast only acts beyond it.
+        const bool consumed = utils::pathLength(global_plan_up_to_inversion_) < 1e-3;
+        const bool stranded_zone =
+          stranded_handoff_radius_ > 0.0 && check.distance <= stranded_handoff_radius_;
+        checkHandoffFailFast(global_pose, check, consumed && !stranded_zone);
+      } else {
+        resetFailFastState();
+      }
+    }
+    if (handed_off) {
+      {
+        const auto & cusp_pose = global_plan_up_to_inversion_.poses.back().pose.position;
+        const double blocked_s = (has_in_gate_since_ && clock_) ?
+          (clock_->now() - in_gate_since_).seconds() : -1.0;
+        const double nan = std::numeric_limits<double>::quiet_NaN();
+        const double xy = stranded_handoff ? getCuspDistance(global_pose) : check.distance;
+        RCLCPP_INFO(logger_,
+          "[HANDOFF_OK] cusp=%u gate=%s xy=%.4fm along=%.4fm cross=%.4fm yaw=%.3frad "
+          "gate_xy=%.3fm blocked_s=%.2f seg_len=%.3fm robot=(%.3f,%.3f,%.3f) "
+          "cusp_pose=(%.3f,%.3f) entry=(%.3f,%.3f,%.3f)",
+          cusp_index_, stranded_handoff ? "stranded" : check.gate, xy,
+          stranded_handoff ? nan : check.along, stranded_handoff ? nan : check.cross,
+          stranded_handoff ? nan : check.yaw_error,
+          stranded_handoff ? stranded_handoff_radius_ : check.active_xy_tol, blocked_s,
+          current_segment_length_,
+          global_pose.pose.position.x, global_pose.pose.position.y,
+          tf2::getYaw(global_pose.pose.orientation), cusp_pose.x, cusp_pose.y,
+          has_segment_entry_ ? segment_entry_x_ : nan,
+          has_segment_entry_ ? segment_entry_y_ : nan,
+          has_segment_entry_ ? segment_entry_yaw_ : nan);
+      }
+      ++cusp_index_;
+      setSegmentEntry(global_pose);
+      has_in_gate_since_ = false;
+      resetFailFastState();
       stranded_cycles_ = 0u;
       // A stranded handoff short-circuits the tolerance check, which would otherwise have reset the
       // Layer 1 count; do it here so no relaxation carries into the next segment.
@@ -303,6 +362,7 @@ nav_msgs::msg::Path PathHandler::transformPath(
     }
   } else {
     stranded_cycles_ = 0u;
+    resetFailFastState();
   }
 
   const double real_tgp_length = static_cast<double>(utils::pathLength(transformed_plan));
@@ -820,7 +880,114 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
     handoff_blocked_cycles_ = 0u;
     exhausted_along_track_cycles_ = 0u;
     has_last_exhausted_check_pose_ = false;
+    // A different active cusp starts a fresh miss and a fresh segment record.
+    resetFailFastState();
+    need_segment_entry_ = true;
+    has_segment_entry_ = false;
+    has_in_gate_since_ = false;
+    cusp_index_ = 1u;
   }
+  if (enforce_path_inversion_) {
+    logCuspPlan();
+  }
+}
+
+void PathHandler::resetFailFastState()
+{
+  ff_active_ = false;
+}
+
+void PathHandler::setSegmentEntry(const geometry_msgs::msg::PoseStamped & global_pose)
+{
+  segment_entry_x_ = global_pose.pose.position.x;
+  segment_entry_y_ = global_pose.pose.position.y;
+  segment_entry_yaw_ = tf2::getYaw(global_pose.pose.orientation);
+  has_segment_entry_ = true;
+  need_segment_entry_ = false;
+}
+
+void PathHandler::logCuspPlan() const
+{
+  // Same rule as utils::findFirstPathInversion: a negative dot product between consecutive
+  // steps marks the middle pose as a cusp.
+  const auto & poses = global_plan_.poses;
+  std::string cusps;
+  size_t n = 0u;
+  for (size_t i = 1; i + 1 < poses.size(); ++i) {
+    const float oa_x = poses[i].pose.position.x - poses[i - 1].pose.position.x;
+    const float oa_y = poses[i].pose.position.y - poses[i - 1].pose.position.y;
+    const float ab_x = poses[i + 1].pose.position.x - poses[i].pose.position.x;
+    const float ab_y = poses[i + 1].pose.position.y - poses[i].pose.position.y;
+    if ((oa_x * ab_x) + (oa_y * ab_y) < 0.0f) {
+      char buf[64];
+      std::snprintf(
+        buf, sizeof(buf), " %zu:(%.3f,%.3f)", ++n, poses[i].pose.position.x,
+        poses[i].pose.position.y);
+      cusps += buf;
+    }
+  }
+  RCLCPP_INFO(logger_,
+    "[CUSP_PLAN] poses=%zu frame=%s cusps=%zu%s", poses.size(),
+    global_plan_.header.frame_id.c_str(), n, cusps.c_str());
+}
+
+void PathHandler::checkHandoffFailFast(
+  const geometry_msgs::msg::PoseStamped & global_pose, const HandoffCheck & check,
+  bool consumed)
+{
+  // Eligible miss: segment consumed and the robot outside the active XY gate. XY only: a robot
+  // inside the gate but blocked on yaw is the yaw relaxation's business, not a miss.
+  // Without a clock (bare unit-test handler) there is no timer and fail-fast never fires.
+  if (!consumed || !(check.distance > check.active_xy_tol) || !clock_) {
+    resetFailFastState();
+    return;
+  }
+  const rclcpp::Time now = clock_->now();
+  if (!ff_active_) {
+    ff_active_ = true;
+    ff_start_ = now;
+    ff_last_improvement_ = now;
+    ff_first_distance_ = check.distance;
+    ff_best_distance_ = check.distance;
+  } else if (check.distance <=  // NOLINT
+    ff_best_distance_ - std::max(handoff_fail_fast_min_closing_, 0.0))
+  {
+    // A qualifying improvement restarts the window: the deadline is one window after the
+    // last one, not one window after the miss began.
+    ff_best_distance_ = check.distance;
+    ff_last_improvement_ = now;
+  }
+  const double since_improvement = (now - ff_last_improvement_).seconds();
+  const double in_miss = (now - ff_start_).seconds();
+  if (since_improvement < std::max(handoff_fail_fast_window_s_, 0.0) &&
+    in_miss < std::max(handoff_fail_fast_max_s_, 0.0))
+  {
+    return;
+  }
+
+  const auto & cusp_pose = global_plan_up_to_inversion_.poses.back().pose.position;
+  const double nan = std::numeric_limits<double>::quiet_NaN();
+  RCLCPP_INFO(logger_,
+    "[HANDOFF_FAIL_FAST] cusp=%u gate=%s xy=%.4fm(tol=%.3f) along=%.4fm cross=%.4fm "
+    "yaw=%.3frad first=%.4fm best=%.4fm miss_s=%.2f since_improve_s=%.2f seg_len=%.3fm "
+    "robot=(%.3f,%.3f,%.3f) cusp_pose=(%.3f,%.3f) entry=(%.3f,%.3f,%.3f)",
+    cusp_index_, check.gate, check.distance, check.active_xy_tol, check.along, check.cross,
+    check.yaw_error, ff_first_distance_, ff_best_distance_, in_miss, since_improvement,
+    current_segment_length_,
+    global_pose.pose.position.x, global_pose.pose.position.y,
+    tf2::getYaw(global_pose.pose.orientation), cusp_pose.x, cusp_pose.y,
+    has_segment_entry_ ? segment_entry_x_ : nan,
+    has_segment_entry_ ? segment_entry_y_ : nan,
+    has_segment_entry_ ? segment_entry_yaw_ : nan);
+  char msg[160];
+  std::snprintf(
+    msg, sizeof(msg),
+    "Cusp hand-off missed (fail-fast): cusp %u at %.3f m > %.3f m gate, no closing for %.2f s",
+    cusp_index_, check.distance, check.active_xy_tol, since_improvement);
+  // Clear before throwing: setPath() keeps state for a replan whose first cusp is within 5 cm
+  // of this one (same_active_cusp), and that replan must start with a fresh timer.
+  resetFailFastState();
+  throw nav2_core::InvalidPath(msg);
 }
 
 void PathHandler::updateCurrentSegmentDirection()
@@ -976,7 +1143,8 @@ geometry_msgs::msg::PoseStamped PathHandler::getTransformedGoal(
 bool PathHandler::isWithinInversionTolerances(
   const geometry_msgs::msg::PoseStamped & robot_pose,
   bool * handoff_blocked_by_along_track,
-  double * along_track_remaining_output) const
+  double * along_track_remaining_output,
+  HandoffCheck * check) const
 {
   if (handoff_blocked_by_along_track) {
     *handoff_blocked_by_along_track = false;
@@ -1107,6 +1275,15 @@ bool PathHandler::isWithinInversionTolerances(
   bool result = !premature_along_track &&
     distance <= active_xy_tol &&
     std::fabs(angle_distance) <= active_yaw_tol;
+  if (check) {
+    check->distance = distance;
+    check->yaw_error = std::fabs(angle_distance);
+    check->along = along_track_remaining;
+    check->cross = cross_track_offset;
+    check->active_xy_tol = active_xy_tol;
+    check->gate = (is_lateral_exhausted && !standard_result) ? "exhausted" :
+      (is_micro_cusp ? "micro" : "normal");
+  }
 
   if (premature_along_track && distance <= active_xy_tol &&
     std::fabs(angle_distance) <= active_yaw_tol && clock_)
