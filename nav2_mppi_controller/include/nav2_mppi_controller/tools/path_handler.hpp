@@ -191,6 +191,12 @@ protected:
   /** @brief Log every cusp of the current global plan ([CUSP_PLAN]). */
   void logCuspPlan() const;
 
+  /**
+    * @brief XY tolerance for a side use of the hand-off gate: the side-use parameter when set
+    * (>= 0), otherwise inversion_xy_tolerance (today's behaviour).
+    */
+  double sideUseXyTolerance(double side_use_tolerance) const;
+
 
   /**
    * @brief Check whether ghost extension should be activated for the current path segment
@@ -352,6 +358,11 @@ protected:
   unsigned int cusp_index_{1u};  // 1-based index of the active cusp within the received plan
   bool has_in_gate_since_{false};
   rclcpp::Time in_gate_since_{0, 0, RCL_ROS_TIME};
+  // Side uses of the hand-off gate (ROBOT). < 0 = follow inversion_xy_tolerance (today's
+  // behaviour), so the gate can be tightened without silently moving these three.
+  double progress_anchor_xy_tolerance_{-1.0};  // straight-approach progress anchor radius
+  double terminal_stub_xy_tolerance_{-1.0};    // terminal goal-snap stub goal-distance cap
+  double micro_cusp_xy_tolerance_{-1.0};       // segment length that counts as a micro-cusp
   bool enforce_path_inversion_{false};
   unsigned int inversion_locale_{0u};
   bool terminal_stub_aligned_{false};

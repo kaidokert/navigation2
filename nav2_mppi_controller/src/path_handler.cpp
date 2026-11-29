@@ -83,6 +83,10 @@ void PathHandler::initialize(
     getParam(handoff_fail_fast_window_s_, "handoff_fail_fast_window_s", 0.5);
     getParam(handoff_fail_fast_min_closing_, "handoff_fail_fast_min_closing", 0.005);
     getParam(handoff_fail_fast_max_s_, "handoff_fail_fast_max_s", 2.0);
+    // Side uses of the hand-off gate (ROBOT). -1 = follow inversion_xy_tolerance (unchanged).
+    getParam(progress_anchor_xy_tolerance_, "progress_anchor_xy_tolerance", -1.0);
+    getParam(terminal_stub_xy_tolerance_, "terminal_stub_xy_tolerance", -1.0);
+    getParam(micro_cusp_xy_tolerance_, "micro_cusp_xy_tolerance", -1.0);
     handoff_yaw_relax_per_cycle_ = std::max(handoff_yaw_relax_per_cycle_, 0.0);
     handoff_yaw_relax_cap_ = std::max(
       handoff_yaw_relax_cap_, static_cast<double>(inversion_yaw_tolerance_));
@@ -524,7 +528,7 @@ nav_msgs::msg::Path PathHandler::transformPath(
       geometry_msgs::msg::PoseStamped progress_anchor;
       unsigned int anchor_mx, anchor_my;
       if (singleton_is_cusp && short_path_is_straight &&
-        robot_to_cusp <= inversion_xy_tolerance_ &&
+        robot_to_cusp <= sideUseXyTolerance(progress_anchor_xy_tolerance_) &&
         transformPose(costmap_->getGlobalFrameID(), global_pose, progress_anchor) &&
         costmap_->getCostmap()->worldToMap(
           progress_anchor.pose.position.x, progress_anchor.pose.position.y,
@@ -892,6 +896,12 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
   }
 }
 
+double PathHandler::sideUseXyTolerance(double side_use_tolerance) const
+{
+  return side_use_tolerance >= 0.0 ?
+         side_use_tolerance : static_cast<double>(inversion_xy_tolerance_);
+}
+
 void PathHandler::resetFailFastState()
 {
   ff_active_ = false;
@@ -1088,7 +1098,7 @@ void PathHandler::absorbTerminalGoalSnapMicroStub()
   const double max_stub_len = std::min(terminal_stub_max_length_, micro_cusp_length_threshold_);
   const double max_goal_dist = std::min(
     max_stub_len,
-    std::min(static_cast<double>(inversion_xy_tolerance_), effective_goal_xy_tol));
+    std::min(sideUseXyTolerance(terminal_stub_xy_tolerance_), effective_goal_xy_tol));
   const double max_yaw_diff = std::min(
     terminal_stub_max_yaw_diff_,
     static_cast<double>(inversion_yaw_tolerance_) * micro_cusp_yaw_scale_);
@@ -1171,7 +1181,7 @@ bool PathHandler::isWithinInversionTolerances(
   // separately prevents handoff while a positioning leg remains unconsumed.
   const bool is_micro_cusp =
     (current_segment_length_ < micro_cusp_length_threshold_) &&
-    (current_segment_length_ <= static_cast<double>(inversion_xy_tolerance_) ||
+    (current_segment_length_ <= sideUseXyTolerance(micro_cusp_xy_tolerance_) ||
     global_plan_up_to_inversion_.poses.size() <= 2u);
   const double effective_yaw_tol = is_micro_cusp ?
     inversion_yaw_tolerance_ * micro_cusp_yaw_scale_ :

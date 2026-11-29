@@ -151,6 +151,11 @@ public:
     return isWithinInversionTolerances(robot_pose, nullptr, nullptr, &check);
   }
 
+  double sideUseXyToleranceWrapper(double v) const
+  {
+    return sideUseXyTolerance(v);
+  }
+
   rclcpp::Clock::SharedPtr test_clock_;
 };
 
@@ -2070,5 +2075,120 @@ TEST(PathHandlerFailFastTests, NoClockNeverThrows)
   check.active_xy_tol = 0.1;
   for (int i = 0; i < 10; ++i) {
     EXPECT_NO_THROW(handler.checkHandoffFailFastWrapper(makeYawPose(0.0, 0.0, 0.0), check, true));
+  }
+}
+
+// Side uses of the hand-off gate: at -1 they follow inversion_xy_tolerance (today's behaviour);
+// set explicitly, they take over and stop moving with the gate.
+namespace
+{
+FailFastSetup makeSideUseHandler(
+  const std::string & node_name, double gate, double micro = -1.0, double stub = -1.0,
+  double anchor = -1.0)
+{
+  FailFastSetup s;
+  s.handler = std::make_unique<PathHandlerWrapper>();
+  s.node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(node_name);
+  s.node->declare_parameter("dummy.max_robot_pose_search_dist", rclcpp::ParameterValue(99999.9));
+  s.node->declare_parameter("dummy.enforce_path_inversion", rclcpp::ParameterValue(true));
+  s.node->declare_parameter("dummy.inversion_xy_tolerance", rclcpp::ParameterValue(gate));
+  s.node->declare_parameter("dummy.inversion_yaw_tolerance", rclcpp::ParameterValue(0.35));
+  s.node->declare_parameter("dummy.micro_cusp_length_threshold", rclcpp::ParameterValue(0.30));
+  s.node->declare_parameter("dummy.micro_cusp_yaw_scale", rclcpp::ParameterValue(2.5));
+  s.node->declare_parameter("dummy.micro_cusp_xy_tolerance", rclcpp::ParameterValue(micro));
+  s.node->declare_parameter("dummy.terminal_stub_xy_tolerance", rclcpp::ParameterValue(stub));
+  s.node->declare_parameter("dummy.progress_anchor_xy_tolerance", rclcpp::ParameterValue(anchor));
+  s.costmap_ros = makeConfiguredCostmapRos();
+  s.param_handler = std::make_shared<ParametersHandler>(s.node);
+  s.handler->initialize(
+    s.node, "dummy", s.costmap_ros, s.costmap_ros->getTfBuffer(), s.param_handler.get());
+  publishIdentityTf(s.node, s.costmap_ros->getTfBuffer());
+  return s;
+}
+
+// 12 cm forward segment (4 poses) to a cusp at (0.62, 0.5), then a reverse leg.
+nav_msgs::msg::Path makeShortSegmentPath()
+{
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (int i = 0; i <= 3; ++i) {
+    path.poses.push_back(makeYawPose(0.50 + 0.04 * i, 0.5, 0.0));
+  }
+  for (int i = 1; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(0.62 - 0.1 * i, 0.5, 0.0));
+  }
+  return path;
+}
+
+// Office #16 terminal cusp with a 4.2 cm goal-snap stub (as TerminalGoalSnapMicroStubIsAbsorbed).
+nav_msgs::msg::Path makeTerminalStubPath()
+{
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  path.poses.push_back(makeYawPose(0.703, 0.340, -1.969));
+  path.poses.push_back(makeYawPose(0.758, 0.436, -1.805));
+  path.poses.push_back(makeYawPose(0.777, 0.533, -1.724));
+  path.poses.push_back(makeYawPose(0.782, 0.582, -1.646));  // cusp
+  path.poses.push_back(makeYawPose(0.780, 0.540, -M_PI_2));  // 4.2 cm stub
+  return path;
+}
+}  // namespace
+
+TEST(PathHandlerSideUseTests, UnsetFollowsGateSetTakesOver)
+{
+  auto s = makeSideUseHandler("side_helper_node", 0.10);
+  EXPECT_NEAR(s.handler->sideUseXyToleranceWrapper(-1.0), 0.10, 1e-6);
+  EXPECT_NEAR(s.handler->sideUseXyToleranceWrapper(0.15), 0.15, 1e-12);
+  EXPECT_NEAR(s.handler->sideUseXyToleranceWrapper(0.0), 0.0, 1e-12);
+}
+
+TEST(PathHandlerSideUseTests, MicroCuspTest)
+{
+  // 12 cm segment: micro only when the micro tolerance is >= 0.12 m.
+  const auto robot = makeYawPose(0.62, 0.5, 0.0);
+  {  // gate 0.15, unset: micro, as today
+    auto s = makeSideUseHandler("side_micro_a_node", 0.15);
+    s.handler->setPath(makeShortSegmentPath());
+    HandoffCheck c;
+    s.handler->isWithinInversionTolerancesCheck(robot, c);
+    EXPECT_STREQ(c.gate, "micro");
+  }
+  {  // gate 0.10, unset: follows the gate, no longer micro
+    auto s = makeSideUseHandler("side_micro_b_node", 0.10);
+    s.handler->setPath(makeShortSegmentPath());
+    HandoffCheck c;
+    s.handler->isWithinInversionTolerancesCheck(robot, c);
+    EXPECT_STREQ(c.gate, "normal");
+  }
+  {  // gate 0.10, pinned at 0.15: micro again
+    auto s = makeSideUseHandler("side_micro_c_node", 0.10, 0.15);
+    s.handler->setPath(makeShortSegmentPath());
+    HandoffCheck c;
+    s.handler->isWithinInversionTolerancesCheck(robot, c);
+    EXPECT_STREQ(c.gate, "micro");
+  }
+}
+
+TEST(PathHandlerSideUseTests, TerminalStubGoalDistance)
+{
+  // The stub's goal is 4.2 cm from the cusp: absorbed (cusp yaw snapped to -90 deg) only when the
+  // stub tolerance is >= 0.042 m.
+  auto cusp_yaw = [](PathHandlerWrapper & h) {
+      return tf2::getYaw(h.getInvertedPath().poses.back().pose.orientation);
+    };
+  {  // gate 0.03, unset: not absorbed
+    auto s = makeSideUseHandler("side_stub_a_node", 0.03);
+    s.handler->setPath(makeTerminalStubPath());
+    EXPECT_NEAR(cusp_yaw(*s.handler), -1.646, 1e-3);
+  }
+  {  // gate 0.03, pinned at 0.15: absorbed
+    auto s = makeSideUseHandler("side_stub_b_node", 0.03, -1.0, 0.15);
+    s.handler->setPath(makeTerminalStubPath());
+    EXPECT_NEAR(cusp_yaw(*s.handler), -M_PI_2, 1e-4);
+  }
+  {  // gate 0.15, unset: absorbed, as today
+    auto s = makeSideUseHandler("side_stub_c_node", 0.15);
+    s.handler->setPath(makeTerminalStubPath());
+    EXPECT_NEAR(cusp_yaw(*s.handler), -M_PI_2, 1e-4);
   }
 }
