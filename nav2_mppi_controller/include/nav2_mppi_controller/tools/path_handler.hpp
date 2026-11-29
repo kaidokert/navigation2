@@ -347,6 +347,7 @@ protected:
   bool ff_active_{false};
   rclcpp::Time ff_start_{0, 0, RCL_ROS_TIME};
   rclcpp::Time ff_last_improvement_{0, 0, RCL_ROS_TIME};
+  rclcpp::Time ff_last_tick_{0, 0, RCL_ROS_TIME};  // last eligible-miss tick
   double ff_first_distance_{0.0};
   double ff_best_distance_{0.0};
   // Per-segment bookkeeping for the [HANDOFF_OK] / [HANDOFF_FAIL_FAST] lines.

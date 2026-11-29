@@ -889,8 +889,9 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
     need_segment_entry_ = true;
     has_segment_entry_ = false;
     has_in_gate_since_ = false;
-    cusp_index_ = 1u;
   }
+  // The active cusp is always the first cusp of the received plan ([CUSP_PLAN] numbering).
+  cusp_index_ = 1u;
   if (enforce_path_inversion_) {
     logCuspPlan();
   }
@@ -921,6 +922,8 @@ void PathHandler::logCuspPlan() const
   // Same rule as utils::findFirstPathInversion: a negative dot product between consecutive
   // steps marks the middle pose as a cusp.
   const auto & poses = global_plan_.poses;
+  // Bound the line: list at most this many cusps, count the rest.
+  constexpr size_t kMaxListedCusps = 32u;
   std::string cusps;
   size_t n = 0u;
   for (size_t i = 1; i + 1 < poses.size(); ++i) {
@@ -928,10 +931,10 @@ void PathHandler::logCuspPlan() const
     const float oa_y = poses[i].pose.position.y - poses[i - 1].pose.position.y;
     const float ab_x = poses[i + 1].pose.position.x - poses[i].pose.position.x;
     const float ab_y = poses[i + 1].pose.position.y - poses[i].pose.position.y;
-    if ((oa_x * ab_x) + (oa_y * ab_y) < 0.0f) {
+    if ((oa_x * ab_x) + (oa_y * ab_y) < 0.0f && ++n <= kMaxListedCusps) {
       char buf[64];
       std::snprintf(
-        buf, sizeof(buf), " %zu:(%.3f,%.3f)", ++n, poses[i].pose.position.x,
+        buf, sizeof(buf), " %zu:(%.3f,%.3f)", n, poses[i].pose.position.x,
         poses[i].pose.position.y);
       cusps += buf;
     }
@@ -953,6 +956,16 @@ void PathHandler::checkHandoffFailFast(
     return;
   }
   const rclcpp::Time now = clock_->now();
+  // A miss is one continuous run of eligible ticks. A gap longer than the window since the last
+  // one (a new goal on the same cusp, a pause) or ROS time going backwards starts a fresh miss,
+  // so a stale timer can never fire on the first tick.
+  if (ff_active_ &&
+    (now < ff_last_tick_ ||
+    (now - ff_last_tick_).seconds() > std::max(handoff_fail_fast_window_s_, 0.0)))
+  {
+    resetFailFastState();
+  }
+  ff_last_tick_ = now;
   if (!ff_active_) {
     ff_active_ = true;
     ff_start_ = now;
@@ -989,11 +1002,14 @@ void PathHandler::checkHandoffFailFast(
     has_segment_entry_ ? segment_entry_x_ : nan,
     has_segment_entry_ ? segment_entry_y_ : nan,
     has_segment_entry_ ? segment_entry_yaw_ : nan);
-  char msg[160];
+  const bool by_cap = in_miss >= std::max(handoff_fail_fast_max_s_, 0.0);
+  char msg[192];
   std::snprintf(
     msg, sizeof(msg),
-    "Cusp hand-off missed (fail-fast): cusp %u at %.3f m > %.3f m gate, no closing for %.2f s",
-    cusp_index_, check.distance, check.active_xy_tol, since_improvement);
+    "Cusp hand-off missed (fail-fast, %s): cusp %u at %.3f m > %.3f m gate, "
+    "%.2f s without closing, %.2f s in the miss",
+    by_cap ? "hard cap" : "window", cusp_index_, check.distance, check.active_xy_tol,
+    since_improvement, in_miss);
   // Clear before throwing: setPath() keeps state for a replan whose first cusp is within 5 cm
   // of this one (same_active_cusp), and that replan must start with a fresh timer.
   resetFailFastState();

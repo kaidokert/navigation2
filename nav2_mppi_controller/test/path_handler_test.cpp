@@ -2002,11 +2002,11 @@ TEST(PathHandlerFailFastTests, StrandedRadiusTakesPrecedence)
 {
   {
     auto s = makeFailFastHandler("ff_stranded_in_node", true, 0.5, 0.005, 2.0, 0.20);
-    // Ticks 0.6 s apart: the fail-fast window (0.5 s) has run out by the 2nd tick, before the
+    // Ticks one window (0.5 s) apart: the window has run out by the 2nd tick, before the
     // stranded handoff's 3rd cycle, so only the stranded radius keeps fail-fast out.
     EXPECT_NO_THROW(tick(*s.handler, 0.0, 1.0, 0.65));
-    EXPECT_NO_THROW(tick(*s.handler, 0.6, 1.0, 0.65));
-    EXPECT_NO_THROW(tick(*s.handler, 1.2, 1.0, 0.65));
+    EXPECT_NO_THROW(tick(*s.handler, 0.5, 1.0, 0.65));
+    EXPECT_NO_THROW(tick(*s.handler, 1.0, 1.0, 0.65));
     EXPECT_EQ(s.handler->getInversionLocale(), 0u);  // stranded handed off on the 3rd cycle
   }
   {
@@ -2076,6 +2076,47 @@ TEST(PathHandlerFailFastTests, NoClockNeverThrows)
   for (int i = 0; i < 10; ++i) {
     EXPECT_NO_THROW(handler.checkHandoffFailFastWrapper(makeYawPose(0.0, 0.0, 0.0), check, true));
   }
+}
+
+// A miss improved once, then stalled: it fires one window after that improvement, not at the cap,
+// and jitter below the first distance (but not below the new best) does not re-arm it.
+TEST(PathHandlerFailFastTests, ImproveThenStallFiresOneWindowLater)
+{
+  auto s = makeFailFastHandler("ff_improve_stall_node", true, 0.5, 0.005, 5.0);
+  EXPECT_NO_THROW(tick(*s.handler, 0.0, 1.0, 0.70));
+  EXPECT_NO_THROW(tick(*s.handler, 0.05, 1.0, 0.69));  // 1 cm closer: window restarts
+  for (int i = 2; i < 11; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.69 - 0.0001 * (i % 2))) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 0.55, 1.0, 0.69), nav2_core::InvalidPath);
+}
+
+// Miss state left by an earlier goal on the same cusp (no throw: cancel, timeout, goal reached)
+// must not fire on the new goal's first tick; the new goal gets a fresh window.
+TEST(PathHandlerFailFastTests, StaleMissFromEarlierGoalStartsFresh)
+{
+  auto s = makeFailFastHandler("ff_stale_goal_node", true);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.65));
+  }
+  s.handler->setPath(makeFailFastPath());  // same cusp: same_active_cusp keeps other state
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 60.0 + 0.05 * i, 1.0, 0.65)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 60.5, 1.0, 0.65), nav2_core::InvalidPath);
+}
+
+// ROS time going backwards (sim reset, bag loop) restarts the miss instead of stalling it.
+TEST(PathHandlerFailFastTests, BackwardTimeStartsFreshMiss)
+{
+  auto s = makeFailFastHandler("ff_backward_time_node", true);
+  for (int i = 0; i < 5; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 10.0 + 0.05 * i, 1.0, 0.65));
+  }
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 5.0 + 0.05 * i, 1.0, 0.65)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 5.5, 1.0, 0.65), nav2_core::InvalidPath);
 }
 
 // Side uses of the hand-off gate: at -1 they follow inversion_xy_tolerance (today's behaviour);
@@ -2191,4 +2232,40 @@ TEST(PathHandlerSideUseTests, TerminalStubGoalDistance)
     s.handler->setPath(makeTerminalStubPath());
     EXPECT_NEAR(cusp_yaw(*s.handler), -M_PI_2, 1e-4);
   }
+}
+
+TEST(PathHandlerSideUseTests, ProgressAnchorRadius)
+{
+  // Robot 6 cm short of a one-pose reverse setup cusp (as
+  // BlockedOnePoseSetupRetainsProgressTargetWithoutGhostExtension): the progress anchor (robot
+  // pose prepended, 2 poses) is added only when the anchor radius is >= 0.06 m.
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  path.poses.push_back(makeYawPose(0.50, 0.50, 0.0));
+  path.poses.push_back(makeYawPose(0.24, 0.50, 0.0));  // reverse setup cusp
+  path.poses.push_back(makeYawPose(0.50, 0.50, 0.0));
+  auto run = [&](const std::string & name, double gate, double anchor) {
+      PathHandlerWrapper handler;
+      auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(name);
+      node->declare_parameter("dummy.enforce_path_inversion", rclcpp::ParameterValue(true));
+      node->declare_parameter("dummy.inversion_xy_tolerance", rclcpp::ParameterValue(gate));
+      node->declare_parameter("dummy.inversion_yaw_tolerance", rclcpp::ParameterValue(0.09));
+      node->declare_parameter("dummy.micro_cusp_length_threshold", rclcpp::ParameterValue(0.30));
+      node->declare_parameter("dummy.micro_cusp_yaw_scale", rclcpp::ParameterValue(7.5));
+      node->declare_parameter("dummy.cusp_along_track_threshold", rclcpp::ParameterValue(0.015));
+      node->declare_parameter("dummy.min_inversion_horizon", rclcpp::ParameterValue(0.0));
+      node->declare_parameter(
+        "dummy.progress_anchor_xy_tolerance", rclcpp::ParameterValue(anchor));
+      auto costmap_ros = makeConfiguredCostmapRos();
+      ParametersHandler parameters(node);
+      handler.initialize(node, "dummy", costmap_ros, costmap_ros->getTfBuffer(), &parameters);
+      publishIdentityTf(node, costmap_ros->getTfBuffer());
+      handler.setPath(path);
+      const auto transformed = handler.transformPath(makeYawPose(0.30, 0.50, 0.34, "odom"));
+      EXPECT_EQ(handler.getInversionLocale(), 2u) << name;
+      return transformed.poses.size();
+    };
+  EXPECT_EQ(run("side_anchor_a_node", 0.15, -1.0), 2u) << "gate 0.15, unset: anchor, as today";
+  EXPECT_EQ(run("side_anchor_b_node", 0.05, -1.0), 1u) << "gate 0.05, unset: follows the gate";
+  EXPECT_EQ(run("side_anchor_c_node", 0.05, 0.15), 2u) << "gate 0.05, pinned 0.15: anchor";
 }
