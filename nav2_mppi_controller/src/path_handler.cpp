@@ -857,6 +857,7 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
   two_pose_post_cusp_segment_ = false;
   has_cusp_original_orientation_ = false;
   bool same_active_cusp = false;
+  bool cusp_moved = false;
   if (enforce_path_inversion_) {
     inversion_locale_ = utils::removePosesAfterFirstInversion(global_plan_up_to_inversion_);
     if (inversion_locale_ > 0u &&
@@ -873,6 +874,7 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
           tf2::getYaw(new_cusp.orientation),
           tf2::getYaw(prev_cusp_pose.orientation)));
         same_active_cusp = (std::hypot(cusp_dx, cusp_dy) <= 0.05) && (cusp_dyaw <= 0.10);
+        cusp_moved = cusp_dx != 0.0 || cusp_dy != 0.0;
       }
     }
     current_segment_length_ = static_cast<double>(
@@ -895,8 +897,9 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
   } else {
     // Same cusp, but its pose may have moved (up to 5 cm): distances measured against the old
     // pose are not comparable, so the next tick rebases the closing baseline (timers kept).
-    // Only a miss in progress has a baseline; a new miss sets its own.
-    ff_rebase_ = ff_active_;
+    // Only a miss in progress has a baseline (a new miss sets its own), and an unchanged cusp
+    // keeps it; a rebase already pending stays pending.
+    ff_rebase_ = ff_rebase_ || (ff_active_ && cusp_moved);
   }
   // The active cusp is always the first cusp of the received plan ([CUSP_PLAN] numbering).
   cusp_index_ = 1u;

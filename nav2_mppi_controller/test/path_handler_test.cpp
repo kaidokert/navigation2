@@ -2154,6 +2154,16 @@ TEST(PathHandlerFailFastTests, ReplanMovingSameCuspRebasesClosing)
   EXPECT_THROW(tick(*s.handler, 0.50, 0.96, 0.65), nav2_core::InvalidPath);
 }
 
+// Unchanged replans before every tick do not rebase: closing progress is still credited.
+TEST(PathHandlerFailFastTests, UnchangedReplansKeepCreditingClosing)
+{
+  auto s = makeFailFastHandler("ff_unchanged_replan_node", true, 0.5, 0.005, 5.0);
+  for (int i = 0; i <= 15; ++i) {
+    s.handler->setPath(makeFailFastPath());
+    EXPECT_NO_THROW(tick(*s.handler, 0.1 * i, 1.0, 0.75 - 0.006 * i)) << "tick " << i;
+  }
+}
+
 // A same-cusp replan with no miss in progress leaves no rebase pending: a real closing move on
 // the new miss's second tick still counts and renews the window.
 TEST(PathHandlerFailFastTests, ReplanWithoutMissLeavesNoRebase)
