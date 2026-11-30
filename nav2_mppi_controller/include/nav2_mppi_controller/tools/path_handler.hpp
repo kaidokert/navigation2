@@ -350,6 +350,7 @@ protected:
   rclcpp::Time ff_last_tick_{0, 0, RCL_ROS_TIME};  // last eligible-miss tick
   double ff_first_distance_{0.0};
   double ff_best_distance_{0.0};
+  bool ff_rebase_{false};  // a replan kept the cusp: rebase the closing baseline next tick
   // Per-segment bookkeeping for the [HANDOFF_OK] / [HANDOFF_FAIL_FAST] lines.
   bool need_segment_entry_{true};
   bool has_segment_entry_{false};

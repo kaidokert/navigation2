@@ -224,6 +224,7 @@ nav_msgs::msg::Path PathHandler::transformPath(
   } catch (...) {
     stranded_cycles_ = 0u;  // a failed cycle breaks the consecutive stranded count
     resetFailFastState();   // likewise for the fail-fast miss timer
+    has_in_gate_since_ = false;  // and the in-gate time: a TF outage is not time in the gate
     throw;
   }
   if (need_segment_entry_) {
@@ -279,7 +280,9 @@ nav_msgs::msg::Path PathHandler::transformPath(
         // stranded handoff owns the miss, so fail-fast only acts beyond it.
         const bool consumed = utils::pathLength(global_plan_up_to_inversion_) < 1e-3;
         const bool stranded_zone =
-          stranded_handoff_radius_ > 0.0 && check.distance <= stranded_handoff_radius_;
+          stranded_handoff_radius_ > 0.0 &&
+          getCuspDistance(global_pose) <= stranded_handoff_radius_;  // same double as the
+                                                                     // stranded test above
         checkHandoffFailFast(global_pose, check, consumed && !stranded_zone);
       } else {
         resetFailFastState();
@@ -889,6 +892,11 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
     need_segment_entry_ = true;
     has_segment_entry_ = false;
     has_in_gate_since_ = false;
+  } else {
+    // Same cusp, but its pose may have moved (up to 5 cm): distances measured against the old
+    // pose are not comparable, so the next tick rebases the closing baseline (timers kept).
+    // Only a miss in progress has a baseline; a new miss sets its own.
+    ff_rebase_ = ff_active_;
   }
   // The active cusp is always the first cusp of the received plan ([CUSP_PLAN] numbering).
   cusp_index_ = 1u;
@@ -906,6 +914,7 @@ double PathHandler::sideUseXyTolerance(double side_use_tolerance) const
 void PathHandler::resetFailFastState()
 {
   ff_active_ = false;
+  ff_rebase_ = false;
 }
 
 void PathHandler::setSegmentEntry(const geometry_msgs::msg::PoseStamped & global_pose)
@@ -972,11 +981,19 @@ void PathHandler::checkHandoffFailFast(
     ff_last_improvement_ = now;
     ff_first_distance_ = check.distance;
     ff_best_distance_ = check.distance;
-  } else if (check.distance <=  // NOLINT
-    ff_best_distance_ - std::max(handoff_fail_fast_min_closing_, 0.0))
+  } else if (ff_rebase_) {
+    // A replan kept this cusp but may have moved it: measure closing from here on.
+    ff_best_distance_ = check.distance;
+    ff_rebase_ = false;
+  } else if ((now - ff_last_improvement_).seconds() <  // NOLINT
+    std::max(handoff_fail_fast_window_s_, 0.0) &&
+    check.distance < ff_best_distance_ &&
+    check.distance <= ff_best_distance_ - std::max(handoff_fail_fast_min_closing_, 0.0))
   {
     // A qualifying improvement restarts the window: the deadline is one window after the
-    // last one, not one window after the miss began.
+    // last one, not one window after the miss began. It must arrive before the deadline (a
+    // late one cannot renew an expired window) and be a real decrease (with min_closing 0 an
+    // unchanged distance is not closing).
     ff_best_distance_ = check.distance;
     ff_last_improvement_ = now;
   }

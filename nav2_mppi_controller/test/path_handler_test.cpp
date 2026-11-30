@@ -2119,6 +2119,53 @@ TEST(PathHandlerFailFastTests, BackwardTimeStartsFreshMiss)
   EXPECT_THROW(tick(*s.handler, 5.5, 1.0, 0.65), nav2_core::InvalidPath);
 }
 
+// With min_closing 0 an unchanged distance is not closing: a stationary robot still fires at
+// one window, not at the hard cap.
+TEST(PathHandlerFailFastTests, ZeroMinClosingStationaryFiresAtWindow)
+{
+  auto s = makeFailFastHandler("ff_zero_closing_node", true, 0.5, 0.0, 5.0);
+  for (int i = 0; i < 10; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 1.0, 0.65)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 0.50, 1.0, 0.65), nav2_core::InvalidPath);
+}
+
+// An improvement first seen on or after the deadline cannot renew an expired window.
+TEST(PathHandlerFailFastTests, LateImprovementDoesNotRenewExpiredWindow)
+{
+  auto s = makeFailFastHandler("ff_late_improve_node", true, 0.5, 0.005, 5.0);
+  EXPECT_NO_THROW(tick(*s.handler, 0.0, 1.0, 0.70));
+  EXPECT_NO_THROW(tick(*s.handler, 0.45, 1.0, 0.70));  // inside the window, no closing
+  EXPECT_THROW(tick(*s.handler, 0.55, 1.0, 0.69), nav2_core::InvalidPath);  // 1 cm, too late
+}
+
+// A replan that keeps the cusp but moves it 4 cm rebases the closing baseline: the shift alone
+// (5.2 mm closer to the new pose) is not an improvement, so the window is not renewed.
+TEST(PathHandlerFailFastTests, ReplanMovingSameCuspRebasesClosing)
+{
+  auto s = makeFailFastHandler("ff_rebase_node", true, 0.5, 0.005, 5.0);
+  for (int i = 0; i < 6; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 0.96, 0.65)) << "tick " << i;
+  }
+  s.handler->setPath(makeFailFastPath(-0.04));  // cusp (1.0, 0.5) -> (0.96, 0.5): same cusp
+  for (int i = 6; i < 10; ++i) {
+    EXPECT_NO_THROW(tick(*s.handler, 0.05 * i, 0.96, 0.65)) << "tick " << i;
+  }
+  EXPECT_THROW(tick(*s.handler, 0.50, 0.96, 0.65), nav2_core::InvalidPath);
+}
+
+// A same-cusp replan with no miss in progress leaves no rebase pending: a real closing move on
+// the new miss's second tick still counts and renews the window.
+TEST(PathHandlerFailFastTests, ReplanWithoutMissLeavesNoRebase)
+{
+  auto s = makeFailFastHandler("ff_no_rebase_node", true, 0.5, 0.005, 5.0);
+  s.handler->setPath(makeFailFastPath());  // same cusp, no miss yet
+  EXPECT_NO_THROW(tick(*s.handler, 0.0, 1.0, 0.70));
+  EXPECT_NO_THROW(tick(*s.handler, 0.30, 1.0, 0.69));  // 1 cm closer: window restarts
+  EXPECT_NO_THROW(tick(*s.handler, 0.60, 1.0, 0.69));
+  EXPECT_THROW(tick(*s.handler, 0.80, 1.0, 0.69), nav2_core::InvalidPath);
+}
+
 // Side uses of the hand-off gate: at -1 they follow inversion_xy_tolerance (today's behaviour);
 // set explicitly, they take over and stop moving with the gate.
 namespace
