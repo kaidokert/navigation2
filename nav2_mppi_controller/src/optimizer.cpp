@@ -1044,7 +1044,7 @@ geometry_msgs::msg::TwistStamped Optimizer::getValidatedControlFromSequenceAsTwi
   }
   // Only a finite (but colliding) sequence may stay as the warm start. After a failed rollout
   // fallback control_sequence_ is the rejected mean again (tryRolloutFallback restores it).
-  if (!settings_.keep_warm_start_on_unsafe_output || !finite) {
+  if (!settings_.keep_warm_start_on_unsafe_output || !finite || !controlSequenceFinite()) {
     control_sequence_.reset(settings_.time_steps);
     control_history_.fill({0.0f, 0.0f, 0.0f});
   } else {
