@@ -448,14 +448,14 @@ TEST_F(FallbackTest, KeptWarmStartIsTheRejectedMeanNotATriedRollout)
       opt.rollouts(rows);
       const unsigned int n = opt.settings_.time_steps;
       for (unsigned int i = 0; i < n; ++i) {
-        opt.control_sequence_.vx(i) = 0.20f + 0.001f * static_cast<float>(i);
+        opt.control_sequence_.vx(i) = 0.40f + 0.001f * static_cast<float>(i);
         opt.control_sequence_.wz(i) = 0.0f;
       }
       EXPECT_THROW(opt.emit(), nav2_core::NoValidControl);
       EXPECT_EQ(opt.fallback_rank_, -1);
       const unsigned int k = shift ? 1 : 0;
       for (unsigned int i = 0; i + k < n; ++i) {
-        EXPECT_FLOAT_EQ(opt.control_sequence_.vx(i), 0.20f + 0.001f * static_cast<float>(i + k));
+        EXPECT_FLOAT_EQ(opt.control_sequence_.vx(i), 0.40f + 0.001f * static_cast<float>(i + k));
         EXPECT_FLOAT_EQ(opt.control_sequence_.wz(i), 0.0f);
       }
     }
