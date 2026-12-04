@@ -437,8 +437,8 @@ TEST_F(FallbackTest, KeptWarmStartIsTheRejectedMeanNotATriedRollout)
   // Every rollout collides and differs from the mean; in the second case the tries stop early
   // at a non-finite cost.
   const std::vector<std::vector<std::array<float, 3>>> cases = {
-    {{{0.31f, 0.0f, 0.0f}}, {{0.32f, 0.01f, 1.0f}}, {{0.33f, -0.01f, 2.0f}}},
-    {{{0.31f, 0.0f, 0.0f}}, {{0.32f, 0.01f, nan}}, {{0.33f, -0.01f, nan}}}};
+    {{{0.3f, 0.0f, 0.0f}}, {{0.3f, 0.01f, 1.0f}}, {{0.3f, -0.01f, 2.0f}}},
+    {{{0.3f, 0.0f, 0.0f}}, {{0.3f, 0.01f, nan}}, {{0.3f, -0.01f, nan}}}};
   for (const auto & rows : cases) {
     for (const bool shift : {false, true}) {
       opt.configure(cm, shift);
@@ -448,14 +448,14 @@ TEST_F(FallbackTest, KeptWarmStartIsTheRejectedMeanNotATriedRollout)
       opt.rollouts(rows);
       const unsigned int n = opt.settings_.time_steps;
       for (unsigned int i = 0; i < n; ++i) {
-        opt.control_sequence_.vx(i) = 0.40f + 0.001f * static_cast<float>(i);
+        opt.control_sequence_.vx(i) = 0.30f + 0.001f * static_cast<float>(i);
         opt.control_sequence_.wz(i) = 0.0f;
       }
       EXPECT_THROW(opt.emit(), nav2_core::NoValidControl);
       EXPECT_EQ(opt.fallback_rank_, -1);
       const unsigned int k = shift ? 1 : 0;
       for (unsigned int i = 0; i + k < n; ++i) {
-        EXPECT_FLOAT_EQ(opt.control_sequence_.vx(i), 0.40f + 0.001f * static_cast<float>(i + k));
+        EXPECT_FLOAT_EQ(opt.control_sequence_.vx(i), 0.30f + 0.001f * static_cast<float>(i + k));
         EXPECT_FLOAT_EQ(opt.control_sequence_.wz(i), 0.0f);
       }
     }
