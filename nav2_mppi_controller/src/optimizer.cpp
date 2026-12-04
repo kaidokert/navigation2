@@ -138,6 +138,8 @@ void Optimizer::getParams()
   getParam(s.sampling_std.vy, "vy_std", 0.2f);
   getParam(s.sampling_std.wz, "wz_std", 0.4f);
   getParam(s.retry_attempt_limit, "retry_attempt_limit", 1);
+  // GENERIC, default false (stock: a rejected final sequence is zeroed). See README.
+  getParam(s.keep_warm_start_on_unsafe_output, "keep_warm_start_on_unsafe_output", false);
   // GENERIC, default 0 = off (stock behaviour: a rejected mean stops the robot and resets the
   // sequence). N > 0: on a final-check rejection try the N cheapest sampled rollouts of the last
   // iteration, under the same constraints and final check, and emit the first that passes.
@@ -1010,7 +1012,8 @@ geometry_msgs::msg::TwistStamped Optimizer::getValidatedControlFromSequenceAsTwi
 {
   const bool tracing = trace_cycles_ || trace_rejections_;
   // Validate raw controls before clamping can turn NaN/Inf into a finite bound.
-  if (controlSequenceFinite()) {
+  const bool finite = controlSequenceFinite();
+  if (finite) {
     // Smoothing follows optimization and can invalidate the Ackermann cone.
     // No velocity or steering adjustment is permitted after this validation.
     applyControlSequenceConstraints();
@@ -1039,8 +1042,19 @@ geometry_msgs::msg::TwistStamped Optimizer::getValidatedControlFromSequenceAsTwi
     trace_final_ = control_sequence_;
     trace_final_nonfinite_ = true;
   }
-  control_sequence_.reset(settings_.time_steps);
-  control_history_.fill({0.0f, 0.0f, 0.0f});
+  // Only a finite (but colliding) sequence may stay as the warm start. After a failed rollout
+  // fallback control_sequence_ is the rejected mean again (tryRolloutFallback restores it).
+  if (!settings_.keep_warm_start_on_unsafe_output || !finite || !controlSequenceFinite()) {
+    control_sequence_.reset(settings_.time_steps);
+    control_history_.fill({0.0f, 0.0f, 0.0f});
+  } else {
+    // The server publishes a zero twist for this cycle, not the rejected command that smoothing
+    // wrote into the history; and the next cycle starts one step later, as after a sent command.
+    control_history_.back() = {0.0f, 0.0f, 0.0f};
+    if (settings_.shift_control_sequence) {
+      shiftControlSequence();
+    }
+  }
   throw nav2_core::NoValidControl("Final MPPI control sequence is not collision-free");
 }
 
