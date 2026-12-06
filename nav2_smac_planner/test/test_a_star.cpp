@@ -1918,9 +1918,11 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
       expansion.tryAnalyticExpansion(mid_node, goal_node, getter, iterations, best_cost),
       nullptr);
     ASSERT_TRUE(expansion.hasDeferredShot());
+    // without a goal node there is nothing to apply the shot to: refused, shot kept
+    EXPECT_EQ(expansion.takeDeferredShot(nullptr), nullptr);
+    EXPECT_TRUE(expansion.hasDeferredShot());
     expansion.setTraceRequestId(5);
     EXPECT_FALSE(expansion.hasDeferredShot());
-    EXPECT_EQ(expansion.takeDeferredShot(nullptr), nullptr);
   }
 
   // (b) The search has since visited every graph node the kept shot runs over. Applying
@@ -2040,6 +2042,8 @@ TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
     a_star.setStart(50u, 50u, 0u);
     a_star.setGoal(50u, 56u, 0u);
     Node::CoordinateVector path;
+    // the caller's vector is not empty: the fallback must not append to what is in it
+    path.push_back(Node::Coordinates(1.0f, 1.0f, 0.0f));
     int num_it = 0;
     EXPECT_TRUE(a_star.createPath(path, num_it, tolerance, never_cancel));
     EXPECT_LE(num_it, max_iterations);
