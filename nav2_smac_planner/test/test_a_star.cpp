@@ -1771,6 +1771,48 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
     EXPECT_FALSE(expansion.hasDeferredShot()) << "nothing is kept once a result is returned";
   }
 
+  // (a2) The deferred shot starts from the node the parent walk-back settled on (here the
+  // start, five parents behind the node being expanded), not from the expanded node.
+  {
+    nav2_smac_planner::AnalyticExpansion<Node> expansion(
+      nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
+    expansion.setCollisionChecker(&checker);
+    build();
+    Node * prev = start_node;
+    Node * fifth = nullptr;
+    for (unsigned int step = 1u; step <= 5u; ++step) {
+      Node * n = nullptr;
+      getter(Node::getIndex(50u + step, 50u, 0u), n);
+      n->setPose(Node::Coordinates(50.0f + static_cast<float>(step), 50.0f, 0.0f));
+      n->setMotionPrimitiveIndex(0u, TurnDir::FORWARD);
+      n->parent = prev;
+      n->setAccumulatedCost(static_cast<float>(step));
+      n->visited();
+      prev = n;
+      fifth = n;
+    }
+    ASSERT_EQ(fifth, mid_node);
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(fifth, goal_node, getter, iterations, best_cost),
+      nullptr);
+    ASSERT_TRUE(expansion.hasDeferredShot());
+    Node * result = expansion.takeDeferredShot(goal_node);
+    ASSERT_EQ(result, goal_node);
+    bool passes_fifth = false;
+    const auto chain = chain_from(result, fifth, passes_fifth);
+    EXPECT_FALSE(passes_fifth) << "the shot was applied to the expanded node, not its anchor";
+    ASSERT_GE(chain.size(), 4u);
+    EXPECT_EQ(chain.back(), start_node);
+    for (size_t i = 1; i < chain.size(); ++i) {
+      EXPECT_LT(
+        std::hypot(
+          chain[i]->pose.x - chain[i - 1]->pose.x,
+          chain[i]->pose.y - chain[i - 1]->pose.y),
+        2.0f) << "the path jumps at step " << i;
+    }
+  }
+
   // (b) The search has since visited every graph node the kept shot runs over. Applying
   // the kept shot must still give a path from the start to the goal, on detached copies.
   {
@@ -1810,7 +1852,9 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
     // consecutive poses of the path are close: it is one continuous curve
     for (size_t i = 1; i < chain.size(); ++i) {
       EXPECT_LT(
-        std::hypot(chain[i]->pose.x - chain[i - 1]->pose.x, chain[i]->pose.y - chain[i - 1]->pose.y),
+        std::hypot(
+          chain[i]->pose.x - chain[i - 1]->pose.x,
+          chain[i]->pose.y - chain[i - 1]->pose.y),
         2.0f);
     }
   }
@@ -1923,7 +1967,6 @@ TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
     EXPECT_FALSE(a_star.createPath(path, num_it, tolerance, never_cancel))
       << "the second search used the shot of the cancelled one";
     EXPECT_FALSE(a_star.hasDeferredShot());
-
   }
 
   // Dropping the graph drops the shot that points into it.
