@@ -90,6 +90,7 @@ public:
     _trace_schedule_skips = 0;
     _trace_request_attempts = 0;
     _gear_change_deferrals_used = 0;
+    clearDeferredShot();
   }
   uint64_t getTraceOpportunities() const {return _trace_opportunities;}
   uint64_t getTraceScheduleSkips() const {return _trace_schedule_skips;}
@@ -137,6 +138,24 @@ public:
     const AnalyticExpansionNodes & expanded_nodes);
 
   /**
+   * @brief Apply the best gear-changing shot that was deferred during this search, if any.
+   * For a search that ends without reaching the goal: an exact, collision-checked path
+   * to the goal was already found and set aside (analytic_gear_change_deferrals).
+   * @param goal The goal node of the search
+   * @return Node pointer to goal node if a deferred shot was kept, else nullptr
+   */
+  NodePtr takeDeferredShot(const NodePtr & goal);
+
+  /**
+   * @brief Forget the deferred shot. It holds node pointers of one search's graph, so it
+   * must not outlive that search.
+   */
+  void clearDeferredShot();
+
+  /** @brief True while a deferred gear-changing shot is kept for this search. */
+  bool hasDeferredShot() const {return _deferred_shot.anchor != nullptr;}
+
+  /**
    * @brief Takes an expanded nodes to clean up, if necessary, of any state
    * information that may be poluting it from a prior search iteration
    * @param expanded_nodes Expanded node to clean up from search
@@ -144,6 +163,21 @@ public:
   void cleanNode(const NodePtr & nodes);
 
 protected:
+  /**
+   * @brief The cheapest gear-changing shot deferred so far in this search
+   * (analytic_gear_change_deferrals), by whole-path cost: the accumulated cost of the node
+   * it starts from plus its score.
+   */
+  struct DeferredShot
+  {
+    NodePtr anchor{nullptr};        // node the shot starts from (after the parent walk-back)
+    AnalyticExpansionNodes nodes;
+    float score{0.0f};              // scoringFn of the shot alone
+    float path_cost{0.0f};          // anchor accumulated cost + score
+    uint64_t attempt_id{0};
+  };
+
+  DeferredShot _deferred_shot;
   int _gear_change_deferrals_used{0};
   MotionModel _motion_model;
   SearchInfo _search_info;

@@ -544,6 +544,10 @@ bool AStarAlgorithm<NodeT>::createPath(
   _tolerance = tolerance;
   _best_heuristic_node = {std::numeric_limits<float>::max(), 0};
   clearQueue();
+  // A deferred analytic shot holds node pointers of one search's graph.
+  if (_expander) {
+    _expander->clearDeferredShot();
+  }
   timing.emit("start", _queue.size());
 
   timing.outcome = "invalid_input";
@@ -567,6 +571,19 @@ bool AStarAlgorithm<NodeT>::createPath(
   NeighborIterator neighbor_iterator;
   int analytic_iterations = 0;
   int closest_distance = std::numeric_limits<int>::max();
+
+  // The search is about to end without reaching the goal. If a gear-changing analytic shot
+  // was deferred on the way, it is an exact, collision-checked path to the goal: use it.
+  const auto deferred_shot_path = [&, this]() -> bool {
+      NodePtr deferred_goal = _expander->takeDeferredShot(getGoal());
+      if (deferred_goal == nullptr) {
+        return false;
+      }
+      path.clear();
+      const bool found = deferred_goal->backtracePath(path);
+      timing.outcome = found ? "deferred_shot" : "backtrace_failed";
+      return found;
+    };
 
   // Given an index, return a node ptr reference if its collision-free and valid
   const uint64_t max_index = static_cast<uint64_t>(getSizeX()) *
@@ -656,11 +673,15 @@ bool AStarAlgorithm<NodeT>::createPath(
     if (isGoal(current_node)) {
       const bool found = current_node->backtracePath(path);
       timing.outcome = found ? "goal" : "backtrace_failed";
+      _expander->clearDeferredShot();
       return found;
     } else if (_best_heuristic_node.first < getToleranceHeuristic()) {
       // Optimization: Let us find when in tolerance and refine within reason
       approach_iterations++;
       if (approach_iterations >= getOnApproachMaxIterations()) {
+        if (deferred_shot_path()) {
+          return true;
+        }
         const bool found = _graph.at(_best_heuristic_node.second).backtracePath(path);
         timing.outcome = found ? "tolerance" : "backtrace_failed";
         return found;
@@ -692,6 +713,10 @@ bool AStarAlgorithm<NodeT>::createPath(
       }
     }
     timing.add(3, phase_start);
+  }
+
+  if (deferred_shot_path()) {
+    return true;
   }
 
   if (_best_heuristic_node.first < getToleranceHeuristic()) {
@@ -772,6 +797,9 @@ void AStarAlgorithm<NodeT>::clearQueue()
 template<typename NodeT>
 void AStarAlgorithm<NodeT>::clearGraph()
 {
+  if (_expander) {
+    _expander->clearDeferredShot();
+  }
   Graph g;
   std::swap(_graph, g);
   _graph.reserve(100000);
