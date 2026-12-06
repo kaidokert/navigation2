@@ -14,6 +14,7 @@
 
 #include <math.h>
 #include <algorithm>
+#include <set>
 #include <memory>
 #include <string>
 #include <utility>
@@ -1616,6 +1617,335 @@ TEST(AStarTest, analytic_path_rejects_negative_and_upper_bounds_and_wraps_two_pi
     wide_expansion.getAnalyticPath(wide_start, wide_goal, getter, wide_dubins_space, false);
   EXPECT_TRUE(wide_dubins_nodes.empty())
     << "Larger-radius Dubins candidate must sample using its own radius and hit obstacle";
+
+  Node::destroyStaticAssets();
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
+// A lateral shift with no single-gear route inside analytic_expansion_max_length: every
+// analytic shot changes gear, so the gear-change deferral applies on every attempt.
+static nav2_smac_planner::SearchInfo deferredShotSearchInfo(const int deferrals)
+{
+  nav2_smac_planner::SearchInfo info;
+  info.minimum_turning_radius = 6.0f;
+  info.non_straight_penalty = 1.0f;
+  info.change_penalty = 0.0f;
+  info.reverse_penalty = 1.0f;
+  info.cost_penalty = 2.0f;
+  info.analytic_expansion_ratio = 3.5f;
+  info.analytic_expansion_max_length = 25.0f;
+  info.analytic_expansion_max_cost = 200.0f;
+  info.gear_change_penalty = 0.5f;
+  info.analytic_gear_change_deferrals = deferrals;
+  return info;
+}
+
+TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
+{
+  using Node = nav2_smac_planner::NodeHybrid;
+  using TurnDir = nav2_smac_planner::TurnDirection;
+  auto lnode = std::make_shared<rclcpp_lifecycle::LifecycleNode>("deferred_shot_test");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>("deferred_shot_map");
+  costmap_ros->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  auto * costmap = costmap_ros->getCostmap();
+  costmap->resizeMap(100, 100, 0.1, 0.0, 0.0);
+  std::fill_n(
+    costmap->getCharMap(), costmap->getSizeInCellsX() * costmap->getSizeInCellsY(),
+    nav2_costmap_2d::FREE_SPACE);
+
+  const unsigned int size_theta = 72;
+  nav2_smac_planner::GridCollisionChecker checker(costmap_ros, size_theta, lnode);
+  checker.setFootprint(nav2_costmap_2d::Footprint(), true, 0.0);
+
+  nav2_smac_planner::SearchInfo info = deferredShotSearchInfo(2);
+  unsigned int size_x = 100u;
+  unsigned int size_y = 100u;
+  unsigned int size_th = size_theta;
+  Node::initMotionModel(
+    nav2_smac_planner::MotionModel::REEDS_SHEPP, size_x, size_y, size_th, info);
+  Node::precomputeDistanceHeuristic(
+    25.0f, nav2_smac_planner::MotionModel::REEDS_SHEPP, size_theta, info);
+  Node::resetObstacleHeuristic(costmap_ros, 50u, 50u, 50u, 56u, costmap);
+
+  nav2_smac_planner::AStarAlgorithm<Node>::Graph graph;
+  const uint64_t max_index =
+    static_cast<uint64_t>(size_x) * static_cast<uint64_t>(size_y) * static_cast<uint64_t>(size_th);
+  auto getter = [&graph, max_index](const uint64_t & index, Node * & node_rtn) -> bool {
+      if (index >= max_index) {
+        return false;
+      }
+      auto it = graph.find(index);
+      if (it == graph.end()) {
+        node_rtn = &(graph.emplace(index, Node(index)).first->second);
+        return true;
+      }
+      node_rtn = &(it->second);
+      return true;
+    };
+  auto has_record_with = [](const std::vector<std::string> & recs, const std::string & substr) {
+      for (const auto & r : recs) {
+        if (r.find(substr) != std::string::npos) {
+          return true;
+        }
+      }
+      return false;
+    };
+
+  // The search as it runs on such a request: the start, then two nodes further forward,
+  // each with the cost the search spent to reach it.
+  Node * start_node = nullptr;
+  Node * goal_node = nullptr;
+  Node * mid_node = nullptr;
+  Node * far_node = nullptr;
+  const float mid_cost = 5.0f;
+  const float far_cost = 10.0f;
+  auto build = [&]() {
+      graph.clear();
+      getter(Node::getIndex(50u, 50u, 0u), start_node);
+      start_node->setPose(Node::Coordinates(50.0f, 50.0f, 0.0f));
+      start_node->setAccumulatedCost(0.0f);
+      start_node->visited();
+      getter(Node::getIndex(50u, 56u, 0u), goal_node);
+      goal_node->setPose(Node::Coordinates(50.0f, 56.0f, 0.0f));
+      getter(Node::getIndex(55u, 50u, 0u), mid_node);
+      mid_node->setPose(Node::Coordinates(55.0f, 50.0f, 0.0f));
+      mid_node->setMotionPrimitiveIndex(0u, TurnDir::FORWARD);
+      mid_node->parent = start_node;
+      mid_node->setAccumulatedCost(mid_cost);
+      mid_node->visited();
+      getter(Node::getIndex(60u, 50u, 0u), far_node);
+      far_node->setPose(Node::Coordinates(60.0f, 50.0f, 0.0f));
+      far_node->setMotionPrimitiveIndex(0u, TurnDir::FORWARD);
+      far_node->parent = mid_node;
+      far_node->setAccumulatedCost(far_cost);
+      far_node->visited();
+    };
+  // Walk a result back to the start: the nodes on the way, and whether it passes `through`.
+  auto chain_from = [&](Node * result, Node * through, bool & passes) {
+      std::vector<Node *> chain;
+      passes = false;
+      for (Node * p = result; p != nullptr && chain.size() < 500u; p = p->parent) {
+        passes = passes || p == through;
+        chain.push_back(p);
+      }
+      return chain;
+    };
+
+  int iterations = 0;
+  int best_cost = 1000;
+  std::vector<std::string> trace_records;
+
+  // (a) The first deferred shot starts at the start and is the cheapest route. The shot
+  // found when the deferrals run out starts 10 cells further on: it must not replace it.
+  {
+    nav2_smac_planner::AnalyticExpansion<Node> expansion(
+      nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
+    expansion.setCollisionChecker(&checker);
+    expansion.setTraceCallback([&trace_records](const std::string & rec) {
+        trace_records.push_back(rec);
+      });
+    expansion.setTraceRequestId(1);
+    build();
+    trace_records.clear();
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(start_node, goal_node, getter, iterations, best_cost),
+      nullptr) << "no single-gear route: the first shot is deferred";
+    EXPECT_TRUE(expansion.hasDeferredShot());
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(mid_node, goal_node, getter, iterations, best_cost),
+      nullptr) << "second deferral";
+    trace_records.clear();
+    iterations = 0;
+    Node * result = expansion.tryAnalyticExpansion(
+      far_node, goal_node, getter, iterations, best_cost);
+    ASSERT_EQ(result, goal_node);
+    EXPECT_TRUE(has_record_with(trace_records, "\"selected_by\":\"gear_aware_deferred_best\""));
+    bool passes_far = false;
+    const auto chain = chain_from(result, far_node, passes_far);
+    EXPECT_FALSE(passes_far) << "the later, dearer shot from the shifted node was taken";
+    ASSERT_GE(chain.size(), 4u);
+    EXPECT_EQ(chain.back(), start_node) << "the kept shot starts at the start node";
+    EXPECT_FALSE(expansion.hasDeferredShot()) << "nothing is kept once a result is returned";
+  }
+
+  // (b) The search has since visited every graph node the kept shot runs over. Applying
+  // the kept shot must still give a path from the start to the goal, on detached copies.
+  {
+    nav2_smac_planner::AnalyticExpansion<Node> expansion(
+      nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
+    expansion.setCollisionChecker(&checker);
+    build();
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(start_node, goal_node, getter, iterations, best_cost),
+      nullptr);
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(mid_node, goal_node, getter, iterations, best_cost),
+      nullptr);
+    std::set<Node *> graph_nodes;
+    for (auto & entry : graph) {
+      if (&entry.second != goal_node) {
+        entry.second.visited();
+      }
+      graph_nodes.insert(&entry.second);
+    }
+    iterations = 0;
+    Node * result = expansion.tryAnalyticExpansion(
+      far_node, goal_node, getter, iterations, best_cost);
+    ASSERT_EQ(result, goal_node);
+    bool passes_far = false;
+    const auto chain = chain_from(result, far_node, passes_far);
+    EXPECT_FALSE(passes_far);
+    ASSERT_GE(chain.size(), 4u);
+    ASSERT_LT(chain.size(), 500u) << "the parent chain must end";
+    EXPECT_EQ(chain.back(), start_node);
+    for (size_t i = 1; i + 1 < chain.size(); ++i) {
+      EXPECT_EQ(graph_nodes.count(chain[i]), 0u)
+        << "a visited graph node was rewired into the path at step " << i;
+    }
+    // consecutive poses of the path are close: it is one continuous curve
+    for (size_t i = 1; i < chain.size(); ++i) {
+      EXPECT_LT(
+        std::hypot(chain[i]->pose.x - chain[i - 1]->pose.x, chain[i]->pose.y - chain[i - 1]->pose.y),
+        2.0f);
+    }
+  }
+
+  // (c) With no deferrals the first shot is returned at once and nothing is kept.
+  {
+    nav2_smac_planner::SearchInfo no_deferral = deferredShotSearchInfo(0);
+    nav2_smac_planner::AnalyticExpansion<Node> expansion(
+      nav2_smac_planner::MotionModel::REEDS_SHEPP, no_deferral, false, size_theta);
+    expansion.setCollisionChecker(&checker);
+    expansion.setTraceCallback([&trace_records](const std::string & rec) {
+        trace_records.push_back(rec);
+      });
+    expansion.setTraceRequestId(3);
+    build();
+    trace_records.clear();
+    iterations = 0;
+    Node * result = expansion.tryAnalyticExpansion(
+      start_node, goal_node, getter, iterations, best_cost);
+    ASSERT_EQ(result, goal_node);
+    EXPECT_TRUE(has_record_with(trace_records, "\"selected_by\":\"gear_aware_min_score\""));
+    EXPECT_FALSE(expansion.hasDeferredShot());
+    EXPECT_EQ(expansion.takeDeferredShot(goal_node), nullptr);
+  }
+
+  Node::destroyStaticAssets();
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
+class DeferredShotAStar : public nav2_smac_planner::AStarAlgorithm<nav2_smac_planner::NodeHybrid>
+{
+public:
+  using nav2_smac_planner::AStarAlgorithm<nav2_smac_planner::NodeHybrid>::AStarAlgorithm;
+  bool hasDeferredShot() {return _expander->hasDeferredShot();}
+  void dropGraph() {clearGraph();}
+};
+
+TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
+{
+  using Node = nav2_smac_planner::NodeHybrid;
+  auto lnode = std::make_shared<rclcpp_lifecycle::LifecycleNode>("deferred_fallback_test");
+  // More deferrals than the search has iterations: the deferrals never run out.
+  nav2_smac_planner::SearchInfo info = deferredShotSearchInfo(1000);
+  const unsigned int size_theta = 72;
+  int max_iterations = 3;
+  const int it_on_approach = 10;
+  const int terminal_checking_interval = 1;
+  const double max_planning_time = 120.0;
+  const float tolerance = 0.0f;
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>("deferred_fallback_map");
+  costmap_ros->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  auto * costmap = costmap_ros->getCostmap();
+  costmap->resizeMap(100, 100, 0.1, 0.0, 0.0);
+  std::fill_n(
+    costmap->getCharMap(), costmap->getSizeInCellsX() * costmap->getSizeInCellsY(),
+    nav2_costmap_2d::FREE_SPACE);
+  auto checker = std::make_unique<nav2_smac_planner::GridCollisionChecker>(
+    costmap_ros, size_theta, lnode);
+  checker->setFootprint(nav2_costmap_2d::Footprint(), true, 0.0);
+
+  auto never_cancel = []() {return false;};
+
+  // (d) The iteration limit ends the search before the deferrals run out. The deferred
+  // shot is an exact path to the goal: it is returned instead of "no path".
+  {
+    DeferredShotAStar a_star(nav2_smac_planner::MotionModel::REEDS_SHEPP, info);
+    a_star.initialize(
+      false, max_iterations, it_on_approach, terminal_checking_interval,
+      max_planning_time, 25.0f, size_theta);
+    a_star.setCollisionChecker(checker.get());
+    a_star.setStart(50u, 50u, 0u);
+    a_star.setGoal(50u, 56u, 0u);
+    Node::CoordinateVector path;
+    int num_it = 0;
+    EXPECT_TRUE(a_star.createPath(path, num_it, tolerance, never_cancel));
+    EXPECT_LE(num_it, max_iterations);
+    ASSERT_GE(path.size(), 4u);
+    // backtracePath runs goal -> start
+    EXPECT_NEAR(path.front().x, 50.0f, 1e-3f);
+    EXPECT_NEAR(path.front().y, 56.0f, 1e-3f);
+    EXPECT_NEAR(path.back().x, 50.0f, 1e-3f);
+    EXPECT_NEAR(path.back().y, 50.0f, 1e-3f);
+    EXPECT_FALSE(a_star.hasDeferredShot());
+  }
+
+  // (e) A cancelled search leaves a deferred shot behind. The next search must not see it:
+  // with no iterations of its own it has no path.
+  {
+    DeferredShotAStar a_star(nav2_smac_planner::MotionModel::REEDS_SHEPP, info);
+    a_star.initialize(
+      false, max_iterations, it_on_approach, terminal_checking_interval,
+      max_planning_time, 25.0f, size_theta);
+    a_star.setCollisionChecker(checker.get());
+    a_star.setStart(50u, 50u, 0u);
+    a_star.setGoal(50u, 56u, 0u);
+    Node::CoordinateVector path;
+    int num_it = 0;
+    int checks = 0;
+    auto cancel_on_second_check = [&checks]() {return ++checks >= 2;};
+    EXPECT_THROW(
+      a_star.createPath(path, num_it, tolerance, cancel_on_second_check),
+      nav2_core::PlannerCancelled);
+    EXPECT_TRUE(a_star.hasDeferredShot()) << "the cancelled search had deferred a shot";
+
+    a_star.getMaxIterations() = 0;
+    path.clear();
+    num_it = 0;
+    EXPECT_FALSE(a_star.createPath(path, num_it, tolerance, never_cancel))
+      << "the second search used the shot of the cancelled one";
+    EXPECT_FALSE(a_star.hasDeferredShot());
+
+  }
+
+  // Dropping the graph drops the shot that points into it.
+  {
+    DeferredShotAStar a_star(nav2_smac_planner::MotionModel::REEDS_SHEPP, info);
+    a_star.initialize(
+      false, max_iterations, it_on_approach, terminal_checking_interval,
+      max_planning_time, 25.0f, size_theta);
+    a_star.setCollisionChecker(checker.get());
+    a_star.setStart(50u, 50u, 0u);
+    a_star.setGoal(50u, 56u, 0u);
+    Node::CoordinateVector path;
+    int num_it = 0;
+    int checks = 0;
+    auto cancel_on_second_check = [&checks]() {return ++checks >= 2;};
+    EXPECT_THROW(
+      a_star.createPath(path, num_it, tolerance, cancel_on_second_check),
+      nav2_core::PlannerCancelled);
+    EXPECT_TRUE(a_star.hasDeferredShot());
+    a_star.dropGraph();
+    EXPECT_FALSE(a_star.hasDeferredShot());
+  }
 
   Node::destroyStaticAssets();
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());

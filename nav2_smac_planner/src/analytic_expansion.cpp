@@ -123,6 +123,7 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
 
     if (current_node->parent == nullptr) {
       _gear_change_deferrals_used = 0;
+      clearDeferredShot();
     }
 
     // Always run the expansion on the first run in case there is a
@@ -339,19 +340,38 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
         // Let the search try for a one-gear route before settling for a reversal.
         // If a valid 0-reversal candidate exists from this node, fall back to it;
         // otherwise defer and let A* advance.
+        // A deferred shot is kept, not discarded: the search moves on while deferring, and
+        // the shot found once the deferrals run out starts from wherever it has got to.
+        // Shots from different nodes compare by whole-path cost (cost to reach the node
+        // plus the shot's score), never by the shot alone.
         bool used_single_gear_fallback = false;
-        if (gear_aware && countGearChanges(analytic_nodes) > 0 &&
-          _gear_change_deferrals_used < _search_info.analytic_gear_change_deferrals)
-        {
-          ++_gear_change_deferrals_used;
-          if (!best_single_gear_nodes.empty()) {
-            analytic_nodes = best_single_gear_nodes;
-            best_score = best_single_gear_score;
-            selected_attempt_id = best_single_gear_attempt_id;
-            used_single_gear_fallback = true;
-          } else {
-            analytic_iterations--;
-            return NodePtr(nullptr);
+        bool used_deferred_shot = false;
+        if (gear_aware && countGearChanges(analytic_nodes) > 0) {
+          const float path_cost = node->getAccumulatedCost() + best_score;
+          if (_gear_change_deferrals_used < _search_info.analytic_gear_change_deferrals) {
+            ++_gear_change_deferrals_used;
+            if (!best_single_gear_nodes.empty()) {
+              analytic_nodes = best_single_gear_nodes;
+              best_score = best_single_gear_score;
+              selected_attempt_id = best_single_gear_attempt_id;
+              used_single_gear_fallback = true;
+            } else {
+              if (!hasDeferredShot() || path_cost < _deferred_shot.path_cost) {
+                _deferred_shot.anchor = node;
+                _deferred_shot.nodes = analytic_nodes;
+                _deferred_shot.score = best_score;
+                _deferred_shot.path_cost = path_cost;
+                _deferred_shot.attempt_id = selected_attempt_id;
+              }
+              analytic_iterations--;
+              return NodePtr(nullptr);
+            }
+          } else if (hasDeferredShot() && _deferred_shot.path_cost < path_cost) {
+            node = _deferred_shot.anchor;
+            analytic_nodes = _deferred_shot.nodes;
+            best_score = _deferred_shot.score;
+            selected_attempt_id = _deferred_shot.attempt_id;
+            used_deferred_shot = true;
           }
         }
 
@@ -361,13 +381,18 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
                 << "{\"schema\":1,\"event\":\"selection\",\"request_id\":"
                 << _trace_request_id << ",\"attempt_id\":" << selected_attempt_id
                 << ",\"score\":" << best_score << ",\"selected_by\":\""
-                << (used_single_gear_fallback ? "gear_aware_single_gear_fallback" :
-          (gear_aware ? "gear_aware_min_score" : "legacy_min_score"))
+                << (used_deferred_shot ? "gear_aware_deferred_best" :
+          (used_single_gear_fallback ? "gear_aware_single_gear_fallback" :
+          (gear_aware ? "gear_aware_min_score" : "legacy_min_score")))
                 << "\"}";
           _trace_callback(event.str());
         }
 
-        return setAnalyticPath(node, goal_node, analytic_nodes);
+        // setAnalyticPath gives a detached copy to any sample whose graph node the search
+        // has visited since the shot was computed, so an older shot applies safely.
+        const NodePtr result = setAnalyticPath(node, goal_node, analytic_nodes);
+        clearDeferredShot();
+        return result;
       }
     } else {
       if (_trace_callback) {
@@ -380,6 +405,33 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
 
   // No valid motion model - return nullptr
   return NodePtr(nullptr);
+}
+
+template<typename NodeT>
+typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::takeDeferredShot(
+  const NodePtr & goal)
+{
+  if (!hasDeferredShot()) {
+    return NodePtr(nullptr);
+  }
+  if (_trace_callback) {
+    std::ostringstream event;
+    event << std::setprecision(9)
+          << "{\"schema\":1,\"event\":\"selection\",\"request_id\":"
+          << _trace_request_id << ",\"attempt_id\":" << _deferred_shot.attempt_id
+          << ",\"score\":" << _deferred_shot.score
+          << ",\"selected_by\":\"gear_aware_deferred_fallback\"}";
+    _trace_callback(event.str());
+  }
+  const NodePtr result = setAnalyticPath(_deferred_shot.anchor, goal, _deferred_shot.nodes);
+  clearDeferredShot();
+  return result;
+}
+
+template<typename NodeT>
+void AnalyticExpansion<NodeT>::clearDeferredShot()
+{
+  _deferred_shot = DeferredShot();
 }
 
 template<typename NodeT>
