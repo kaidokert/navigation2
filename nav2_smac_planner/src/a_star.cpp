@@ -545,7 +545,9 @@ bool AStarAlgorithm<NodeT>::createPath(
   _best_heuristic_node = {std::numeric_limits<float>::max(), 0};
   clearQueue();
   // A deferred analytic shot holds node pointers of one search's graph.
-  _expander->clearDeferredShot();
+  if (_expander) {
+    _expander->clearDeferredShot();
+  }
   timing.emit("start", _queue.size());
 
   timing.outcome = "invalid_input";
@@ -671,6 +673,7 @@ bool AStarAlgorithm<NodeT>::createPath(
     if (isGoal(current_node)) {
       const bool found = current_node->backtracePath(path);
       timing.outcome = found ? "goal" : "backtrace_failed";
+      _expander->clearDeferredShot();
       return found;
     } else if (_best_heuristic_node.first < getToleranceHeuristic()) {
       // Optimization: Let us find when in tolerance and refine within reason

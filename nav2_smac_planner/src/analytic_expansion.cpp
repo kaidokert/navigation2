@@ -391,7 +391,9 @@ typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::tryAnalytic
         // setAnalyticPath gives a detached copy to any sample whose graph node the search
         // has visited since the shot was computed, so an older shot applies safely.
         const NodePtr result = setAnalyticPath(node, goal_node, analytic_nodes);
-        clearDeferredShot();
+        if (result != nullptr) {
+          clearDeferredShot();
+        }
         return result;
       }
     } else {
@@ -411,7 +413,7 @@ template<typename NodeT>
 typename AnalyticExpansion<NodeT>::NodePtr AnalyticExpansion<NodeT>::takeDeferredShot(
   const NodePtr & goal)
 {
-  if (!hasDeferredShot()) {
+  if (!hasDeferredShot() || goal == nullptr) {
     return NodePtr(nullptr);
   }
   if (_trace_callback) {

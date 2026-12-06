@@ -1060,6 +1060,7 @@ TEST(AStarTest, analytic_handoff_gear_seeding_and_single_gear_fallback)
   expansion.setTraceRequestId(3);
 
   for (int attempt = 1; attempt <= 2; ++attempt) {
+    expansion.clearDeferredShot();  // it points into the graph cleared next
     graph.clear();
     getter(Node::getIndex(49u, 50u, 0u), start_node);
     start_node->setPose(Node::Coordinates(49.0f, 50.0f, 0.0f));
@@ -1079,6 +1080,7 @@ TEST(AStarTest, analytic_handoff_gear_seeding_and_single_gear_fallback)
     EXPECT_FALSE(has_record_with(trace_records, "\"event\":\"selection\""));
   }
 
+  expansion.clearDeferredShot();  // it points into the graph cleared next
   graph.clear();
   getter(Node::getIndex(49u, 50u, 0u), start_node);
   start_node->setPose(Node::Coordinates(49.0f, 50.0f, 0.0f));
@@ -1107,6 +1109,7 @@ TEST(AStarTest, analytic_handoff_gear_seeding_and_single_gear_fallback)
 
   for (int plan_idx = 1; plan_idx <= 2; ++plan_idx) {
     if (plan_idx == 2) {
+      untraced_expansion.clearDeferredShot();  // it points into the graph cleared next
       graph.clear();
       Node * plan2_root = nullptr;
       Node * far_goal = nullptr;
@@ -1124,6 +1127,7 @@ TEST(AStarTest, analytic_handoff_gear_seeding_and_single_gear_fallback)
     }
 
     for (int attempt = 1; attempt <= 2; ++attempt) {
+      untraced_expansion.clearDeferredShot();  // it points into the graph cleared next
       graph.clear();
       getter(Node::getIndex(49u, 50u, 0u), start_node);
       start_node->setPose(Node::Coordinates(49.0f, 50.0f, 0.0f));
@@ -1141,6 +1145,7 @@ TEST(AStarTest, analytic_handoff_gear_seeding_and_single_gear_fallback)
         << "Untraced plan " << plan_idx << " attempt " << attempt << " must be deferred";
     }
 
+    untraced_expansion.clearDeferredShot();  // it points into the graph cleared next
     graph.clear();
     getter(Node::getIndex(49u, 50u, 0u), start_node);
     start_node->setPose(Node::Coordinates(49.0f, 50.0f, 0.0f));
@@ -1764,8 +1769,11 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
     ASSERT_EQ(result, goal_node);
     EXPECT_TRUE(has_record_with(trace_records, "\"selected_by\":\"gear_aware_deferred_best\""));
     bool passes_far = false;
+    bool passes_mid = false;
     const auto chain = chain_from(result, far_node, passes_far);
+    chain_from(result, mid_node, passes_mid);
     EXPECT_FALSE(passes_far) << "the later, dearer shot from the shifted node was taken";
+    EXPECT_FALSE(passes_mid) << "the dearer second deferred shot replaced the first";
     ASSERT_GE(chain.size(), 4u);
     EXPECT_EQ(chain.back(), start_node) << "the kept shot starts at the start node";
     EXPECT_FALSE(expansion.hasDeferredShot()) << "nothing is kept once a result is returned";
@@ -1825,7 +1833,13 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
   // (a4) a shot found when the deferrals run out wins when its whole path is the cheapest.
   // Costs are hand-set far apart so the order does not depend on the shots' own scores.
   const float dear = 1000.0f;
-  for (const bool current_is_cheapest : {false, true}) {
+  // Cases: the second deferred shot is the cheapest; the first deferred shot is the cheapest;
+  // the current shot is the cheapest.
+  enum class Cheapest {SECOND_DEFERRED, FIRST_DEFERRED, CURRENT};
+  for (const Cheapest cheapest :
+    {Cheapest::SECOND_DEFERRED, Cheapest::FIRST_DEFERRED, Cheapest::CURRENT})
+  {
+    const bool current_is_cheapest = cheapest == Cheapest::CURRENT;
     nav2_smac_planner::AnalyticExpansion<Node> expansion(
       nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
     expansion.setCollisionChecker(&checker);
@@ -1840,8 +1854,8 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
     end_node->setMotionPrimitiveIndex(0u, TurnDir::FORWARD);
     end_node->parent = far_node;
     end_node->visited();
-    mid_node->setAccumulatedCost(dear);
-    far_node->setAccumulatedCost(current_is_cheapest ? dear : 1.0f);
+    mid_node->setAccumulatedCost(cheapest == Cheapest::FIRST_DEFERRED ? 1.0f : dear);
+    far_node->setAccumulatedCost(cheapest == Cheapest::SECOND_DEFERRED ? 1.0f : dear);
     end_node->setAccumulatedCost(current_is_cheapest ? 0.0f : 2.0f * dear);
     iterations = 0;
     EXPECT_EQ(
@@ -1865,11 +1879,48 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
       EXPECT_TRUE(has_record_with(trace_records, "\"selected_by\":\"gear_aware_min_score\""));
     } else {
       EXPECT_FALSE(passes_end);
-      EXPECT_TRUE(passes_far) << "the cheaper second deferred shot did not replace the first";
+      EXPECT_EQ(passes_far, cheapest == Cheapest::SECOND_DEFERRED)
+        << "the cheaper of the two deferred shots was not the one kept";
       EXPECT_TRUE(
         has_record_with(trace_records, "\"selected_by\":\"gear_aware_deferred_best\""));
     }
     EXPECT_FALSE(expansion.hasDeferredShot());
+  }
+
+  // (a5) A new search (its start node is expanded) and a new trace request both drop the
+  // kept shot. The start is given a high cost so that, without the reset, the shot kept
+  // from mid_node would survive.
+  {
+    nav2_smac_planner::AnalyticExpansion<Node> expansion(
+      nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
+    expansion.setCollisionChecker(&checker);
+    build();
+    start_node->setAccumulatedCost(dear);
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(mid_node, goal_node, getter, iterations, best_cost),
+      nullptr);
+    ASSERT_TRUE(expansion.hasDeferredShot());
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(start_node, goal_node, getter, iterations, best_cost),
+      nullptr);
+    ASSERT_TRUE(expansion.hasDeferredShot());
+    Node * result = expansion.takeDeferredShot(goal_node);
+    ASSERT_EQ(result, goal_node);
+    bool passes_mid = false;
+    chain_from(result, mid_node, passes_mid);
+    EXPECT_FALSE(passes_mid) << "the shot of the previous search survived a new start";
+
+    build();
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(mid_node, goal_node, getter, iterations, best_cost),
+      nullptr);
+    ASSERT_TRUE(expansion.hasDeferredShot());
+    expansion.setTraceRequestId(5);
+    EXPECT_FALSE(expansion.hasDeferredShot());
+    EXPECT_EQ(expansion.takeDeferredShot(nullptr), nullptr);
   }
 
   // (b) The search has since visited every graph node the kept shot runs over. Applying
@@ -2051,6 +2102,14 @@ TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
     EXPECT_FALSE(a_star.createPath(path, num_it, tolerance, never_cancel))
       << "the second search used the shot of the cancelled one";
     EXPECT_FALSE(a_star.hasDeferredShot());
+  }
+
+  // A search asked for before initialize() still fails as invalid input, not on the expander.
+  {
+    DeferredShotAStar a_star(nav2_smac_planner::MotionModel::REEDS_SHEPP, info);
+    Node::CoordinateVector path;
+    int num_it = 0;
+    EXPECT_THROW(a_star.createPath(path, num_it, tolerance, never_cancel), std::runtime_error);
   }
 
   // Dropping the graph drops the shot that points into it.
