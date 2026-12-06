@@ -221,8 +221,9 @@ The sink is disabled on non-Linux builds. No extra steady-clock read is made at
 construction: the existing search-start timestamp is reused.
 
 Records describe `start`, periodic `checkpoint`, and terminal outcomes, including
-`invalid_input`, `cancelled`, `max_iterations`, `no_path`, `backtrace_failed`, and
-`deadline`. Normal goal/tolerance outcomes distinguish successful backtraces.
+`invalid_input`, `cancelled`, `max_iterations`, `no_path`, `backtrace_failed`,
+`deferred_shot` (the search ended short of the goal and returned the gear-changing analytic
+shot it had deferred), and `deadline`. Normal goal/tolerance outcomes distinguish successful backtraces.
 Terminal records report the actual queue size. Cancellation and deadline checks
 run before checkpoint output; no checkpoint is emitted at iteration zero.
 

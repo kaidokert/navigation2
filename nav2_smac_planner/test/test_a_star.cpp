@@ -1777,6 +1777,10 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
     nav2_smac_planner::AnalyticExpansion<Node> expansion(
       nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
     expansion.setCollisionChecker(&checker);
+    expansion.setTraceCallback([&trace_records](const std::string & rec) {
+        trace_records.push_back(rec);
+      });
+    expansion.setTraceRequestId(2);
     build();
     Node * prev = start_node;
     Node * fifth = nullptr;
@@ -1797,8 +1801,12 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
       expansion.tryAnalyticExpansion(fifth, goal_node, getter, iterations, best_cost),
       nullptr);
     ASSERT_TRUE(expansion.hasDeferredShot());
+    trace_records.clear();
     Node * result = expansion.takeDeferredShot(goal_node);
     ASSERT_EQ(result, goal_node);
+    EXPECT_TRUE(
+      has_record_with(trace_records, "\"selected_by\":\"gear_aware_deferred_fallback\""));
+    EXPECT_FALSE(expansion.hasDeferredShot());
     bool passes_fifth = false;
     const auto chain = chain_from(result, fifth, passes_fifth);
     EXPECT_FALSE(passes_fifth) << "the shot was applied to the expanded node, not its anchor";
@@ -1811,6 +1819,57 @@ TEST(AStarTest, deferred_analytic_shot_is_kept_and_compared_by_whole_path_cost)
           chain[i]->pose.y - chain[i - 1]->pose.y),
         2.0f) << "the path jumps at step " << i;
     }
+  }
+
+  // (a3) Of two deferred shots the cheaper whole path is kept, whichever came first; and
+  // (a4) a shot found when the deferrals run out wins when its whole path is the cheapest.
+  // Costs are hand-set far apart so the order does not depend on the shots' own scores.
+  const float dear = 1000.0f;
+  for (const bool current_is_cheapest : {false, true}) {
+    nav2_smac_planner::AnalyticExpansion<Node> expansion(
+      nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
+    expansion.setCollisionChecker(&checker);
+    expansion.setTraceCallback([&trace_records](const std::string & rec) {
+        trace_records.push_back(rec);
+      });
+    expansion.setTraceRequestId(4);
+    build();
+    Node * end_node = nullptr;
+    getter(Node::getIndex(63u, 50u, 0u), end_node);
+    end_node->setPose(Node::Coordinates(63.0f, 50.0f, 0.0f));
+    end_node->setMotionPrimitiveIndex(0u, TurnDir::FORWARD);
+    end_node->parent = far_node;
+    end_node->visited();
+    mid_node->setAccumulatedCost(dear);
+    far_node->setAccumulatedCost(current_is_cheapest ? dear : 1.0f);
+    end_node->setAccumulatedCost(current_is_cheapest ? 0.0f : 2.0f * dear);
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(mid_node, goal_node, getter, iterations, best_cost),
+      nullptr);
+    iterations = 0;
+    EXPECT_EQ(
+      expansion.tryAnalyticExpansion(far_node, goal_node, getter, iterations, best_cost),
+      nullptr);
+    trace_records.clear();
+    iterations = 0;
+    Node * result = expansion.tryAnalyticExpansion(
+      end_node, goal_node, getter, iterations, best_cost);
+    ASSERT_EQ(result, goal_node);
+    bool passes_end = false;
+    bool passes_far = false;
+    chain_from(result, end_node, passes_end);
+    chain_from(result, far_node, passes_far);
+    if (current_is_cheapest) {
+      EXPECT_TRUE(passes_end) << "a dearer deferred shot replaced the cheapest, current one";
+      EXPECT_TRUE(has_record_with(trace_records, "\"selected_by\":\"gear_aware_min_score\""));
+    } else {
+      EXPECT_FALSE(passes_end);
+      EXPECT_TRUE(passes_far) << "the cheaper second deferred shot did not replace the first";
+      EXPECT_TRUE(
+        has_record_with(trace_records, "\"selected_by\":\"gear_aware_deferred_best\""));
+    }
+    EXPECT_FALSE(expansion.hasDeferredShot());
   }
 
   // (b) The search has since visited every graph node the kept shot runs over. Applying
@@ -1935,6 +1994,31 @@ TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
     EXPECT_LE(num_it, max_iterations);
     ASSERT_GE(path.size(), 4u);
     // backtracePath runs goal -> start
+    EXPECT_NEAR(path.front().x, 50.0f, 1e-3f);
+    EXPECT_NEAR(path.front().y, 56.0f, 1e-3f);
+    EXPECT_NEAR(path.back().x, 50.0f, 1e-3f);
+    EXPECT_NEAR(path.back().y, 50.0f, 1e-3f);
+    EXPECT_FALSE(a_star.hasDeferredShot());
+  }
+
+  // (d2) The same when the search ends on its approach-iteration limit inside the tolerance:
+  // the path ends on the goal itself, not on the nearest node the search reached.
+  {
+    DeferredShotAStar a_star(nav2_smac_planner::MotionModel::REEDS_SHEPP, info);
+    int many_iterations = 10000;
+    const int few_on_approach = 3;
+    const float wide_tolerance = 1000.0f;
+    a_star.initialize(
+      false, many_iterations, few_on_approach, terminal_checking_interval,
+      max_planning_time, 25.0f, size_theta);
+    a_star.setCollisionChecker(checker.get());
+    a_star.setStart(50u, 50u, 0u);
+    a_star.setGoal(50u, 56u, 0u);
+    Node::CoordinateVector path;
+    int num_it = 0;
+    EXPECT_TRUE(a_star.createPath(path, num_it, wide_tolerance, never_cancel));
+    EXPECT_LE(num_it, few_on_approach + 1);
+    ASSERT_GE(path.size(), 4u);
     EXPECT_NEAR(path.front().x, 50.0f, 1e-3f);
     EXPECT_NEAR(path.front().y, 56.0f, 1e-3f);
     EXPECT_NEAR(path.back().x, 50.0f, 1e-3f);
