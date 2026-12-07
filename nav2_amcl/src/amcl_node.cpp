@@ -1480,8 +1480,11 @@ AmclNode::convertMap(const nav_msgs::msg::OccupancyGrid & map_msg)
   map->size_x = map_msg.info.width;
   map->size_y = map_msg.info.height;
   map->scale = map_msg.info.resolution;
-  map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2) * map->scale;
-  map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2) * map->scale;
+  // nav_msgs/MapMetaData: info.origin is the lower-left CORNER of cell (0, 0), so the centre
+  // of cell i is at origin + (i + 0.5) * resolution (as in map_server and costmap_2d).
+  // map_t keeps the world position of the centre of cell size / 2 (MAP_WXGX, MAP_GXWX).
+  map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2 + 0.5) * map->scale;
+  map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2 + 0.5) * map->scale;
 
   map->cells =
     reinterpret_cast<map_cell_t *>(malloc(sizeof(map_cell_t) * map->size_x * map->size_y));
