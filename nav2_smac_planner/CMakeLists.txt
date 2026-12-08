@@ -67,6 +67,7 @@ add_library(${library_name} SHARED
   src/collision_checker.cpp
   src/smoother.cpp
   src/analytic_expansion.cpp
+  src/distance_heuristic_cache.cpp
   src/node_hybrid.cpp
   src/node_lattice.cpp
   src/costmap_downsampler.cpp
@@ -88,6 +89,7 @@ add_library(${library_name}_2d SHARED
   src/smoother.cpp
   src/collision_checker.cpp
   src/analytic_expansion.cpp
+  src/distance_heuristic_cache.cpp
   src/node_hybrid.cpp
   src/node_lattice.cpp
   src/costmap_downsampler.cpp
@@ -109,6 +111,7 @@ add_library(${library_name}_lattice SHARED
   src/smoother.cpp
   src/collision_checker.cpp
   src/analytic_expansion.cpp
+  src/distance_heuristic_cache.cpp
   src/node_hybrid.cpp
   src/node_lattice.cpp
   src/costmap_downsampler.cpp

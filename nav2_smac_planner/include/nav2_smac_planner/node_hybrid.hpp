@@ -409,6 +409,18 @@ public:
     SearchInfo & search_info);
 
   /**
+   * @brief Source used by the most recent precomputeDistanceHeuristic call
+   */
+  enum class DistanceHeuristicLoadSource
+  {
+    NONE = 0,
+    MEMORY_ACTIVE,
+    MEMORY_CACHE,
+    DISK_CACHE,
+    COMPUTED
+  };
+
+  /**
    * @brief Compute the SE2 distance heuristic
    * @param lookup_table_dim Size, in costmap pixels, of the
    * each lookup table dimension to populate
@@ -421,6 +433,16 @@ public:
     const MotionModel & motion_model,
     const unsigned int & dim_3_size,
     const SearchInfo & search_info);
+
+  /**
+   * @brief Get the source that satisfied the most recent precomputeDistanceHeuristic call
+   */
+  static DistanceHeuristicLoadSource getLastDistanceHeuristicLoadSource();
+
+  /**
+   * @brief Clear the in-memory active and cached distance heuristic tables
+   */
+  static void clearDistanceHeuristicMemoryCache();
 
   /**
    * @brief Compute the Obstacle heuristic

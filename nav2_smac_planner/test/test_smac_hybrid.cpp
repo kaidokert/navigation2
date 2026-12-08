@@ -13,12 +13,19 @@
 // limitations under the License. Reserved.
 
 #include <cmath>
+#include <cstdint>
+#include <fstream>
 #include <memory>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <chrono>
+#include <filesystem>
 #include <thread>
+
+#ifndef _WIN32
+#include <unistd.h>
+#endif
 
 #include "gtest/gtest.h"
 #include "nlohmann/json.hpp"
@@ -29,6 +36,7 @@
 #include "nav2_util/lifecycle_node.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "tf2/utils.h"
+#include "nav2_smac_planner/distance_heuristic_cache.hpp"
 #include "nav2_smac_planner/node_hybrid.hpp"
 #include "nav2_smac_planner/a_star.hpp"
 #include "nav2_smac_planner/collision_checker.hpp"
@@ -833,4 +841,255 @@ TEST(SmacTest, multi_instance_downsampler_reconfig_preserves_and_revalidates_obs
   costmap_ros_a.reset();
   node_b.reset();
   node_a.reset();
+}
+
+TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_parity)
+{
+  using Node = nav2_smac_planner::NodeHybrid;
+#ifndef _WIN32
+  const int64_t pid = static_cast<int64_t>(::getpid());
+#else
+  const int64_t pid = 0;
+#endif
+  const auto base_dir = std::filesystem::temp_directory_path() /
+    ("smac_hybrid_plugin_cache_" + std::to_string(pid) + "_" +
+    std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+  const auto cache_dir = base_dir / "dir1";
+  const auto cache_dir_2 = base_dir / "dir2";
+  struct DirCleanup
+  {
+    std::filesystem::path dir;
+    ~DirCleanup()
+    {
+      std::error_code ec;
+      std::filesystem::remove_all(dir, ec);
+    }
+  } cleanup{base_dir};
+
+  auto count_regular_files = [](const std::filesystem::path & dir) -> size_t {
+      std::error_code ec;
+      if (!std::filesystem::exists(dir, ec)) {
+        return 0u;
+      }
+      size_t count = 0u;
+      for (const auto & entry : std::filesystem::directory_iterator(dir, ec)) {
+        if (entry.is_regular_file(ec)) {
+          ++count;
+        }
+      }
+      return count;
+    };
+
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>("cache_plugin_costmap");
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  costmap_ros->getCostmap()->resizeMap(120, 120, 0.05, 0.0, 0.0);
+
+  // Start (40, 40, yaw=0) to goal (40, 55, yaw=pi): 15 cells lateral offset.
+  // With lookup_table_size=4.0 m (+/-40 cells), turning radius=0.6 m (12 cells), and
+  // analytic_expansion_max_length=0.25 m (5 cells), A* must expand inside the lookup window
+  // where nonholonomic distance exceeds the obstacle heuristic before analytic shots apply.
+  geometry_msgs::msg::PoseStamped start, goal;
+  start.header.frame_id = "map";
+  start.pose.position.x = 2.0;
+  start.pose.position.y = 2.0;
+  start.pose.orientation.z = 0.0;
+  start.pose.orientation.w = 1.0;
+  goal.header.frame_id = "map";
+  goal.pose.position.x = 2.0;
+  goal.pose.position.y = 2.75;
+  goal.pose.orientation.z = 1.0;
+  goal.pose.orientation.w = 0.0;
+  auto no_cancel = []() {return false;};
+
+  auto make_node = [&](const std::string & node_name, const std::string & dir, bool declare_dir) {
+      auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(node_name);
+      node->declare_parameter("test.downsample_costmap", false);
+      node->declare_parameter("test.angle_quantization_bins", 36);
+      node->declare_parameter("test.minimum_turning_radius", 0.6);
+      node->declare_parameter("test.lookup_table_size", 4.0);
+      node->declare_parameter("test.analytic_expansion_max_length", 0.25);
+      node->declare_parameter("test.motion_model_for_search", std::string("REEDS_SHEPP"));
+      node->declare_parameter("test.smooth_path", false);
+      if (declare_dir) {
+        node->declare_parameter("test.distance_heuristic_cache_dir", dir);
+      }
+      return node;
+    };
+
+  // 1. Default-off safety + dynamic enabling persists active RAM table without recompute.
+  Node::clearDistanceHeuristicMemoryCache();
+  auto node_cold = make_node("SmacDiskCacheCold", "", false);
+  auto planner_cold = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
+  planner_cold->configure(node_cold, "test", nullptr, costmap_ros);
+  planner_cold->activate();
+  EXPECT_TRUE(node_cold->get_parameter("test.distance_heuristic_cache_dir").as_string().empty());
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_EQ(count_regular_files(cache_dir), 0u);
+
+  ASSERT_TRUE(
+    node_cold->set_parameters_atomically({
+    rclcpp::Parameter("test.distance_heuristic_cache_dir", cache_dir.string())}).successful);
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::MEMORY_ACTIVE);
+  EXPECT_EQ(count_regular_files(cache_dir), 1u);
+
+  const nav_msgs::msg::Path cold_plan = planner_cold->createPlan(start, goal, no_cancel);
+  ASSERT_GT(cold_plan.poses.size(), 4u);
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::MEMORY_ACTIVE)
+    << "Planning must hit the in-memory table with zero disk I/O";
+  const Node::Coordinates start_cells(40.0f, 40.0f, 0.0f);
+  const Node::Coordinates goal_cells(40.0f, 55.0f, 18.0f);
+  const float obs_h = Node::getObstacleHeuristic(start_cells, goal_cells, 2.0f);
+  const float dist_h = Node::getDistanceHeuristic(start_cells, goal_cells, obs_h);
+  EXPECT_GT(dist_h, obs_h)
+    << "Nonholonomic lookup heuristic must dominate obstacle heuristic inside the window";
+  planner_cold->deactivate();
+  planner_cold->cleanup();
+  planner_cold.reset();
+  node_cold.reset();
+
+  // 2. Warm start (clearing RAM + state_space) hits disk cache with exact pose-by-pose parity.
+  Node::clearDistanceHeuristicMemoryCache();
+  Node::motion_table.state_space.reset();
+  auto node_warm = make_node("SmacDiskCacheWarm", cache_dir.string(), true);
+  auto planner_warm = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
+  planner_warm->configure(node_warm, "test", nullptr, costmap_ros);
+  planner_warm->activate();
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::DISK_CACHE);
+  const nav_msgs::msg::Path warm_plan = planner_warm->createPlan(start, goal, no_cancel);
+  ASSERT_EQ(warm_plan.poses.size(), cold_plan.poses.size());
+  for (size_t i = 0u; i < cold_plan.poses.size(); ++i) {
+    EXPECT_DOUBLE_EQ(warm_plan.poses[i].pose.position.x, cold_plan.poses[i].pose.position.x);
+    EXPECT_DOUBLE_EQ(warm_plan.poses[i].pose.position.y, cold_plan.poses[i].pose.position.y);
+    EXPECT_DOUBLE_EQ(
+      warm_plan.poses[i].pose.orientation.z, cold_plan.poses[i].pose.orientation.z);
+    EXPECT_DOUBLE_EQ(
+      warm_plan.poses[i].pose.orientation.w, cold_plan.poses[i].pose.orientation.w);
+  }
+
+  // 3. Dynamic cache_dir migration, turning radius, downsampling, and disabling.
+  ASSERT_TRUE(
+    node_warm->set_parameters_atomically({
+    rclcpp::Parameter("test.distance_heuristic_cache_dir", cache_dir_2.string())}).successful);
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::MEMORY_ACTIVE);
+  EXPECT_EQ(count_regular_files(cache_dir_2), 1u);
+
+  ASSERT_TRUE(
+    node_warm->set_parameters_atomically({
+    rclcpp::Parameter("test.minimum_turning_radius", 0.8)}).successful);
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_EQ(count_regular_files(cache_dir_2), 2u);
+
+  ASSERT_TRUE(
+    node_warm->set_parameters_atomically({
+    rclcpp::Parameter("test.downsample_costmap", true),
+    rclcpp::Parameter("test.downsampling_factor", 2)}).successful);
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_EQ(count_regular_files(cache_dir_2), 3u);
+
+  ASSERT_TRUE(
+    node_warm->set_parameters_atomically({
+    rclcpp::Parameter("test.distance_heuristic_cache_dir", std::string("")),
+    rclcpp::Parameter("test.minimum_turning_radius", 0.7)}).successful);
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_EQ(count_regular_files(cache_dir_2), 3u)
+    << "Disabling distance_heuristic_cache_dir dynamically must stop persisting new tables";
+
+  planner_warm->deactivate();
+  planner_warm->cleanup();
+  planner_warm.reset();
+  node_warm.reset();
+
+  // 4. End-to-end falsifiability: biasing the valid on-disk lookup table changes createPlan().
+  const nav2_smac_planner::DistanceHeuristicCacheKey key{
+    81.0f, nav2_smac_planner::MotionModel::REEDS_SHEPP, 36u, 12.0f};
+  const auto cache_file = nav2_smac_planner::distanceHeuristicCacheFilePath(
+    cache_dir.string(), key);
+  ASSERT_TRUE(std::filesystem::is_regular_file(cache_file));
+  {
+    std::ifstream in(cache_file, std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    nav2_smac_planner::DistanceHeuristicCacheHeader header{};
+    in.read(reinterpret_cast<char *>(&header), sizeof(header));
+    ASSERT_TRUE(static_cast<bool>(in));
+    std::vector<float> payload(static_cast<size_t>(header.entry_count));
+    in.read(
+      reinterpret_cast<char *>(payload.data()),
+      static_cast<std::streamsize>(payload.size() * sizeof(float)));
+    ASSERT_TRUE(static_cast<bool>(in));
+    in.close();
+
+    // Penalize relative x < 0 strongly while setting relative x >= 0 to 0 to steer search.
+    const size_t y_stride = 41u * 36u;
+    for (size_t xi = 0u; xi < 81u; ++xi) {
+      const float bias = (xi < 40u) ? 500.0f : 0.0f;
+      for (size_t offset = 0u; offset < y_stride; ++offset) {
+        payload[xi * y_stride + offset] = bias;
+      }
+    }
+    nav2_smac_planner::computeDistanceHeuristicChecksums(
+      payload.data(),
+      payload.size() * sizeof(float),
+      header.payload_crc32,
+      header.payload_fnv1a);
+    uint64_t ignored_fnv = 0u;
+    nav2_smac_planner::computeDistanceHeuristicChecksums(
+      &header,
+      offsetof(nav2_smac_planner::DistanceHeuristicCacheHeader, header_crc32),
+      header.header_crc32,
+      ignored_fnv);
+    std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
+    out.write(
+      reinterpret_cast<const char *>(payload.data()),
+      static_cast<std::streamsize>(payload.size() * sizeof(float)));
+    out.flush();
+    ASSERT_TRUE(static_cast<bool>(out));
+  }
+
+  Node::clearDistanceHeuristicMemoryCache();
+  auto node_biased = make_node("SmacDiskCacheBiased", cache_dir.string(), true);
+  auto planner_biased = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
+  planner_biased->configure(node_biased, "test", nullptr, costmap_ros);
+  planner_biased->activate();
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::DISK_CACHE);
+  const nav_msgs::msg::Path biased_plan = planner_biased->createPlan(start, goal, no_cancel);
+  ASSERT_GT(biased_plan.poses.size(), 4u);
+  bool plan_changed = biased_plan.poses.size() != cold_plan.poses.size();
+  for (size_t i = 0u; !plan_changed && i < cold_plan.poses.size(); ++i) {
+    const double dx =
+      std::abs(biased_plan.poses[i].pose.position.x - cold_plan.poses[i].pose.position.x);
+    const double dy =
+      std::abs(biased_plan.poses[i].pose.position.y - cold_plan.poses[i].pose.position.y);
+    if (dx > 1e-3 || dy > 1e-3) {
+      plan_changed = true;
+    }
+  }
+  EXPECT_TRUE(plan_changed)
+    << "Mutating the persisted lookup table must measurably alter createPlan()";
+
+  planner_biased->deactivate();
+  planner_biased->cleanup();
+  planner_biased.reset();
+  node_biased.reset();
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+  costmap_ros.reset();
 }
