@@ -655,6 +655,18 @@ TEST(DistanceHeuristicCacheTest, unwritable_or_non_directory_cache_dir_degrades_
       0.0f);
   }
 
+  // Transient write failure recovery: once the blocking file is removed, a subsequent
+  // configure-time precompute persists the active RAM table without OMPL recomputation.
+  std::filesystem::remove(blocking_file);
+  SearchInfo recovery_info;
+  recovery_info.minimum_turning_radius = 6.0f;
+  recovery_info.distance_heuristic_cache_dir = blocking_file.string();
+  NodeHybrid::precomputeDistanceHeuristic(25.0f, MotionModel::REEDS_SHEPP, bins, recovery_info);
+  EXPECT_EQ(
+    NodeHybrid::getLastDistanceHeuristicLoadSource(),
+    NodeHybrid::DistanceHeuristicLoadSource::MEMORY_ACTIVE);
+  EXPECT_EQ(listFiles(blocking_file).size(), 1u);
+
 #ifndef _WIN32
   if (::geteuid() != 0) {
     const auto ro_dir = tmp.path() / "readonly";
@@ -707,6 +719,8 @@ TEST(DistanceHeuristicCacheTest, invalid_keys_and_bounds_are_rejected_cleanly)
   const DistanceHeuristicCacheKey overflow_key{
     16777215.0f, MotionModel::REEDS_SHEPP, 1000000u, 6.0f};
   EXPECT_EQ(nav2_smac_planner::distanceHeuristicExpectedEntryCount(overflow_key), 0u);
+  EXPECT_TRUE(
+    nav2_smac_planner::distanceHeuristicCacheFilePath(tmp.path().string(), overflow_key).empty());
 
   // saveDistanceHeuristicCache rejects wrong size, NaN, +Inf, and negative payloads.
   const DistanceHeuristicCacheKey valid_key{5.0f, MotionModel::REEDS_SHEPP, 8u, 2.0f};
@@ -772,6 +786,11 @@ TEST(DistanceHeuristicCacheTest, concurrent_writers_and_readers_remain_valid)
     reference[i] = static_cast<float>(i % 1024u) * 0.125f;
   }
 
+  std::string seed_detail;
+  ASSERT_TRUE(
+    nav2_smac_planner::saveDistanceHeuristicCache(
+      tmp.path().string(), key, reference, seed_detail)) << seed_detail;
+
   std::atomic<int> save_failures{0};
   std::atomic<int> load_corruptions{0};
   std::atomic<int> load_hits{0};
@@ -810,7 +829,7 @@ TEST(DistanceHeuristicCacheTest, concurrent_writers_and_readers_remain_valid)
             {
               load_corruptions.fetch_add(1, std::memory_order_relaxed);
             }
-          } else if (status != DistanceHeuristicCacheStatus::MISS) {
+          } else {
             load_corruptions.fetch_add(1, std::memory_order_relaxed);
           }
           if (all_written) {

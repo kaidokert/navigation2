@@ -330,7 +330,7 @@ void AStarAlgorithm<NodeT>::setCollisionChecker(GridCollisionChecker * collision
   if constexpr (std::is_same_v<NodeT, NodeHybrid>) {
     if (_is_initialized && _lookup_table_size > 0.0f) {
       NodeT::precomputeDistanceHeuristic(
-        _lookup_table_size, _motion_model, _dim3_size, _search_info);
+        _lookup_table_size, _motion_model, _dim3_size, _search_info, false);
     }
   }
   NodeT::initMotionModel(_motion_model, _x_size, _y_size, _dim3_size, _search_info);

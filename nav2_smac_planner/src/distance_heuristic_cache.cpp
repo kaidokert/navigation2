@@ -23,6 +23,7 @@
 #include <cstddef>
 #include <cstdio>
 #include <cstring>
+#include <exception>
 #include <fstream>
 #include <iomanip>
 #include <limits>
@@ -30,6 +31,7 @@
 #include <random>
 #include <sstream>
 #include <system_error>
+#include <utility>
 
 #ifndef _WIN32
 #include <fcntl.h>
@@ -417,7 +419,7 @@ std::filesystem::path distanceHeuristicCacheFilePath(
   const std::string & cache_dir,
   const DistanceHeuristicCacheKey & key)
 {
-  if (cache_dir.empty() || !isValidCacheKey(key)) {
+  if (cache_dir.empty() || distanceHeuristicExpectedEntryCount(key) == 0u) {
     return {};
   }
   std::ostringstream oss;
@@ -435,7 +437,10 @@ std::filesystem::path distanceHeuristicCacheFilePath(
   return std::filesystem::path(cache_dir) / oss.str();
 }
 
-DistanceHeuristicCacheStatus loadDistanceHeuristicCache(
+namespace
+{
+
+DistanceHeuristicCacheStatus loadDistanceHeuristicCacheImpl(
   const std::string & cache_dir,
   const DistanceHeuristicCacheKey & key,
   size_t expected_entries,
@@ -626,7 +631,7 @@ DistanceHeuristicCacheStatus loadDistanceHeuristicCache(
   return DistanceHeuristicCacheStatus::HIT;
 }
 
-bool saveDistanceHeuristicCache(
+bool saveDistanceHeuristicCacheImpl(
   const std::string & cache_dir,
   const DistanceHeuristicCacheKey & key,
   const std::vector<float> & table,
@@ -723,7 +728,7 @@ bool saveDistanceHeuristicCache(
         ::unlink(path.c_str());
       }
     }
-  } guard{fd, tmp_path, false};
+  } guard{fd, std::move(tmp_path), false};
 
   int io_err = 0;
   if (!writeAllFd(guard.fd, &header, sizeof(header), io_err) ||
@@ -742,7 +747,7 @@ bool saveDistanceHeuristicCache(
     detail_out = "close failed: " + errnoMessage(errno);
     return false;
   }
-  if (std::rename(tmp_path.c_str(), final_path.c_str()) != 0) {
+  if (std::rename(guard.path.c_str(), final_path.c_str()) != 0) {
     detail_out = "atomic rename failed: " + errnoMessage(errno);
     return false;
   }
@@ -797,7 +802,7 @@ bool saveDistanceHeuristicCache(
         std::filesystem::remove(path, remove_ec);
       }
     }
-  } guard{fd, tmp_path, false};
+  } guard{fd, std::move(tmp_path), false};
 
   int io_err = 0;
   if (!writeAllWinFd(guard.fd, &header, sizeof(header), io_err) ||
@@ -817,7 +822,7 @@ bool saveDistanceHeuristicCache(
     return false;
   }
   std::error_code rename_ec;
-  std::filesystem::rename(tmp_path, final_path, rename_ec);
+  std::filesystem::rename(guard.path, final_path, rename_ec);
   if (rename_ec) {
     detail_out = "rename failed: " + rename_ec.message();
     return false;
@@ -825,6 +830,52 @@ bool saveDistanceHeuristicCache(
   guard.keep = true;
   return true;
 #endif
+}
+
+}  // namespace
+
+DistanceHeuristicCacheStatus loadDistanceHeuristicCache(
+  const std::string & cache_dir,
+  const DistanceHeuristicCacheKey & key,
+  size_t expected_entries,
+  std::vector<float> & table_out,
+  std::string & detail_out)
+{
+  try {
+    return loadDistanceHeuristicCacheImpl(
+      cache_dir, key, expected_entries, table_out, detail_out);
+  } catch (const std::exception & e) {
+    try {
+      detail_out = std::string("unexpected exception while loading cache: ") + e.what();
+    } catch (...) {
+      detail_out.clear();
+    }
+    return DistanceHeuristicCacheStatus::IO_ERROR;
+  } catch (...) {
+    detail_out.clear();
+    return DistanceHeuristicCacheStatus::IO_ERROR;
+  }
+}
+
+bool saveDistanceHeuristicCache(
+  const std::string & cache_dir,
+  const DistanceHeuristicCacheKey & key,
+  const std::vector<float> & table,
+  std::string & detail_out)
+{
+  try {
+    return saveDistanceHeuristicCacheImpl(cache_dir, key, table, detail_out);
+  } catch (const std::exception & e) {
+    try {
+      detail_out = std::string("unexpected exception while saving cache: ") + e.what();
+    } catch (...) {
+      detail_out.clear();
+    }
+    return false;
+  } catch (...) {
+    detail_out.clear();
+    return false;
+  }
 }
 
 }  // namespace nav2_smac_planner

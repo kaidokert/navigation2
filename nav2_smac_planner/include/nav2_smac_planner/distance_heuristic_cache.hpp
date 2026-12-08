@@ -34,9 +34,11 @@ namespace nav2_smac_planner
  *
  * The analytic Dubins/Reeds-Shepp distance table depends only on grid-scaled
  * dimensions, motion model, angular bins, and minimum turning radius in cells.
- * Any change in map resolution, downsampling factor, lookup_table_size,
- * minimum_turning_radius, angle_quantization_bins, motion_model, or OMPL
- * version maps to a distinct cache entry and prompts recomputation.
+ * Cache entries differ whenever a key field changes after conversion to grid
+ * units (or when endianness or compiled OMPL version changes); configurations
+ * that map to the same grid-unit key (for example, a 0.05 m map downsampled by
+ * 2 and an undownsampled 0.10 m map with identical geometry) safely share the
+ * same entry.
  */
 struct DistanceHeuristicCacheKey
 {

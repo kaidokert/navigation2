@@ -985,6 +985,17 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
     EXPECT_DOUBLE_EQ(
       warm_plan.poses[i].pose.orientation.w, cold_plan.poses[i].pose.orientation.w);
   }
+
+  // Even if the table is evicted from RAM before createPlan(), planning must stay RAM-only
+  // and never touch the disk cache under the costmap lock.
+  Node::clearDistanceHeuristicMemoryCache();
+  const nav_msgs::msg::Path evicted_plan = planner_warm->createPlan(start, goal, no_cancel);
+  ASSERT_EQ(evicted_plan.poses.size(), cold_plan.poses.size());
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::COMPUTED)
+    << "createPlan() must never read or write the disk cache even on a RAM miss";
+
   planner_warm->deactivate();
   planner_warm->cleanup();
   planner_warm.reset();
@@ -1016,6 +1027,12 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
     Node::getLastDistanceHeuristicLoadSource(),
     Node::DistanceHeuristicLoadSource::COMPUTED);
   EXPECT_EQ(count_regular_files(cache_dir_2), 3u);
+
+  // Invalid dynamic lookup_table_size must be rejected without breaking the live A* instance.
+  EXPECT_FALSE(
+    node_reconf->set_parameters_atomically({
+    rclcpp::Parameter("test.lookup_table_size", -0.125)}).successful);
+  EXPECT_GT(planner_reconf->createPlan(start, goal, no_cancel).poses.size(), 2u);
 
   planner_reconf->deactivate();
   planner_reconf->cleanup();

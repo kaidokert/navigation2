@@ -427,12 +427,14 @@ public:
    * @param motion_model Motion model to use for state space
    * @param dim_3_size Number of quantization bins for caching
    * @param search_info Info containing minimum radius to use
+   * @param allow_disk_cache Whether to read/write the optional disk cache on RAM miss
    */
   static void precomputeDistanceHeuristic(
     const float & lookup_table_dim,
     const MotionModel & motion_model,
     const unsigned int & dim_3_size,
-    const SearchInfo & search_info);
+    const SearchInfo & search_info,
+    bool allow_disk_cache = true);
 
   /**
    * @brief Get the source that satisfied the most recent precomputeDistanceHeuristic call
