@@ -916,21 +916,33 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
       return node;
     };
 
-  // 1. Default-off safety + dynamic enabling persists active RAM table without recompute.
+  // 1. Default-off safety + runtime parameter updates to cache_dir are rejected.
   Node::clearDistanceHeuristicMemoryCache();
-  auto node_cold = make_node("SmacDiskCacheCold", "", false);
-  auto planner_cold = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
-  planner_cold->configure(node_cold, "test", nullptr, costmap_ros);
-  planner_cold->activate();
-  EXPECT_TRUE(node_cold->get_parameter("test.distance_heuristic_cache_dir").as_string().empty());
+  auto node_default = make_node("SmacDiskCacheDefault", "", false);
+  auto planner_default = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
+  planner_default->configure(node_default, "test", nullptr, costmap_ros);
+  planner_default->activate();
+  EXPECT_TRUE(node_default->get_parameter("test.distance_heuristic_cache_dir").as_string().empty());
   EXPECT_EQ(
     Node::getLastDistanceHeuristicLoadSource(),
     Node::DistanceHeuristicLoadSource::COMPUTED);
   EXPECT_EQ(count_regular_files(cache_dir), 0u);
 
-  ASSERT_TRUE(
-    node_cold->set_parameters_atomically({
-    rclcpp::Parameter("test.distance_heuristic_cache_dir", cache_dir.string())}).successful);
+  const auto reject_res = node_default->set_parameters_atomically({
+    rclcpp::Parameter("test.distance_heuristic_cache_dir", cache_dir.string())});
+  EXPECT_FALSE(reject_res.successful);
+  EXPECT_EQ(count_regular_files(cache_dir), 0u);
+  planner_default->deactivate();
+  planner_default->cleanup();
+  planner_default.reset();
+  node_default.reset();
+
+  // Configuring a planner with cache_dir after an uncached RAM table exists persists
+  // the active RAM table without OMPL recomputation.
+  auto node_cold = make_node("SmacDiskCacheCold", cache_dir.string(), true);
+  auto planner_cold = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
+  planner_cold->configure(node_cold, "test", nullptr, costmap_ros);
+  planner_cold->activate();
   EXPECT_EQ(
     Node::getLastDistanceHeuristicLoadSource(),
     Node::DistanceHeuristicLoadSource::MEMORY_ACTIVE);
@@ -973,18 +985,23 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
     EXPECT_DOUBLE_EQ(
       warm_plan.poses[i].pose.orientation.w, cold_plan.poses[i].pose.orientation.w);
   }
+  planner_warm->deactivate();
+  planner_warm->cleanup();
+  planner_warm.reset();
+  node_warm.reset();
 
-  // 3. Dynamic cache_dir migration, turning radius, downsampling, and disabling.
-  ASSERT_TRUE(
-    node_warm->set_parameters_atomically({
-    rclcpp::Parameter("test.distance_heuristic_cache_dir", cache_dir_2.string())}).successful);
+  // 3. Reconfiguring with cache_dir_2 + dynamic turning-radius and downsampling changes.
+  auto node_reconf = make_node("SmacDiskCacheReconf", cache_dir_2.string(), true);
+  auto planner_reconf = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
+  planner_reconf->configure(node_reconf, "test", nullptr, costmap_ros);
+  planner_reconf->activate();
   EXPECT_EQ(
     Node::getLastDistanceHeuristicLoadSource(),
     Node::DistanceHeuristicLoadSource::MEMORY_ACTIVE);
   EXPECT_EQ(count_regular_files(cache_dir_2), 1u);
 
   ASSERT_TRUE(
-    node_warm->set_parameters_atomically({
+    node_reconf->set_parameters_atomically({
     rclcpp::Parameter("test.minimum_turning_radius", 0.8)}).successful);
   EXPECT_EQ(
     Node::getLastDistanceHeuristicLoadSource(),
@@ -992,7 +1009,7 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
   EXPECT_EQ(count_regular_files(cache_dir_2), 2u);
 
   ASSERT_TRUE(
-    node_warm->set_parameters_atomically({
+    node_reconf->set_parameters_atomically({
     rclcpp::Parameter("test.downsample_costmap", true),
     rclcpp::Parameter("test.downsampling_factor", 2)}).successful);
   EXPECT_EQ(
@@ -1000,20 +1017,10 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
     Node::DistanceHeuristicLoadSource::COMPUTED);
   EXPECT_EQ(count_regular_files(cache_dir_2), 3u);
 
-  ASSERT_TRUE(
-    node_warm->set_parameters_atomically({
-    rclcpp::Parameter("test.distance_heuristic_cache_dir", std::string("")),
-    rclcpp::Parameter("test.minimum_turning_radius", 0.7)}).successful);
-  EXPECT_EQ(
-    Node::getLastDistanceHeuristicLoadSource(),
-    Node::DistanceHeuristicLoadSource::COMPUTED);
-  EXPECT_EQ(count_regular_files(cache_dir_2), 3u)
-    << "Disabling distance_heuristic_cache_dir dynamically must stop persisting new tables";
-
-  planner_warm->deactivate();
-  planner_warm->cleanup();
-  planner_warm.reset();
-  node_warm.reset();
+  planner_reconf->deactivate();
+  planner_reconf->cleanup();
+  planner_reconf.reset();
+  node_reconf.reset();
 
   // 4. End-to-end falsifiability: biasing the valid on-disk lookup table changes createPlan().
   const nav2_smac_planner::DistanceHeuristicCacheKey key{

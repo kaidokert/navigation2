@@ -113,16 +113,11 @@ void markPersistAttemptedLocked(
   g_attempted_persist_keys.emplace_back(cache_dir, key);
 }
 
-void ensurePersistedLocked(
+void persistInMemoryTableUnlocked(
   const std::string & cache_dir,
   const DistanceHeuristicCacheKey & disk_key,
-  const DistHeuristicCacheKey & ram_key,
   const LookupTable & table)
 {
-  if (cache_dir.empty() || wasPersistAttemptedLocked(cache_dir, ram_key)) {
-    return;
-  }
-  markPersistAttemptedLocked(cache_dir, ram_key);
   std::string detail;
   const auto path = distanceHeuristicCacheFilePath(cache_dir, disk_key);
   if (saveDistanceHeuristicCache(cache_dir, disk_key, table, detail)) {
@@ -984,7 +979,7 @@ void NodeHybrid::precomputeDistanceHeuristic(
     lookup_table_dim, motion_model, dim_3_size, search_info.minimum_turning_radius};
   const bool use_disk_cache = !search_info.distance_heuristic_cache_dir.empty();
 
-  std::lock_guard<std::mutex> lock(g_dist_heuristic_mutex);
+  std::unique_lock<std::mutex> lock(g_dist_heuristic_mutex);
 
   if (dist_heuristic_lookup_table.size() == expected_size &&
     g_active_dist_heuristic_key == requested_key)
@@ -1001,20 +996,29 @@ void NodeHybrid::precomputeDistanceHeuristic(
       motion_table.state_space = std::move(new_state_space);
     }
     size_lookup = lookup_table_dim;
-    if (use_disk_cache) {
-      ensurePersistedLocked(
-        search_info.distance_heuristic_cache_dir, disk_key, requested_key,
-        dist_heuristic_lookup_table);
+    LookupTable persist_snapshot;
+    bool need_persist = false;
+    if (use_disk_cache &&
+      !wasPersistAttemptedLocked(search_info.distance_heuristic_cache_dir, requested_key))
+    {
+      markPersistAttemptedLocked(search_info.distance_heuristic_cache_dir, requested_key);
+      persist_snapshot = dist_heuristic_lookup_table;
+      need_persist = true;
     }
     g_last_dist_heuristic_load_source.store(
       DistanceHeuristicLoadSource::MEMORY_ACTIVE, std::memory_order_release);
+    lock.unlock();
+    if (need_persist) {
+      persistInMemoryTableUnlocked(
+        search_info.distance_heuristic_cache_dir, disk_key, persist_snapshot);
+    }
     return;
   }
 
   auto new_state_space = makeDistanceStateSpace(
     motion_model, search_info.minimum_turning_radius);
 
-  auto commit_table = [&](LookupTable & replacement, DistanceHeuristicLoadSource source) {
+  auto commit_table_locked = [&](LookupTable & replacement, DistanceHeuristicLoadSource source) {
       stashActiveTableLocked();
       dist_heuristic_lookup_table.swap(replacement);
       if (motion_table.min_turning_radius != search_info.minimum_turning_radius ||
@@ -1035,16 +1039,28 @@ void NodeHybrid::precomputeDistanceHeuristic(
     if (cache_it->second.size() == expected_size) {
       LookupTable cached_table = std::move(cache_it->second);
       g_dist_heuristic_cache.erase(cache_it);
-      commit_table(cached_table, DistanceHeuristicLoadSource::MEMORY_CACHE);
-      if (use_disk_cache) {
-        ensurePersistedLocked(
-          search_info.distance_heuristic_cache_dir, disk_key, requested_key,
-          dist_heuristic_lookup_table);
+      commit_table_locked(cached_table, DistanceHeuristicLoadSource::MEMORY_CACHE);
+      LookupTable persist_snapshot;
+      bool need_persist = false;
+      if (use_disk_cache &&
+        !wasPersistAttemptedLocked(search_info.distance_heuristic_cache_dir, requested_key))
+      {
+        markPersistAttemptedLocked(search_info.distance_heuristic_cache_dir, requested_key);
+        persist_snapshot = dist_heuristic_lookup_table;
+        need_persist = true;
+      }
+      lock.unlock();
+      if (need_persist) {
+        persistInMemoryTableUnlocked(
+          search_info.distance_heuristic_cache_dir, disk_key, persist_snapshot);
       }
       return;
     }
     g_dist_heuristic_cache.erase(cache_it);
   }
+
+  // Release the static table mutex before disk I/O or slow OMPL computation.
+  lock.unlock();
 
   if (use_disk_cache) {
     const auto load_start = steady_clock::now();
@@ -1053,8 +1069,11 @@ void NodeHybrid::precomputeDistanceHeuristic(
     const DistanceHeuristicCacheStatus status = loadDistanceHeuristicCache(
       search_info.distance_heuristic_cache_dir, disk_key, expected_size, loaded, detail);
     if (status == DistanceHeuristicCacheStatus::HIT) {
-      commit_table(loaded, DistanceHeuristicLoadSource::DISK_CACHE);
+      lock.lock();
+      commit_table_locked(loaded, DistanceHeuristicLoadSource::DISK_CACHE);
       markPersistAttemptedLocked(search_info.distance_heuristic_cache_dir, requested_key);
+      const size_t loaded_entries = dist_heuristic_lookup_table.size();
+      lock.unlock();
       const double elapsed_ms =
         duration_cast<duration<double, std::milli>>(steady_clock::now() - load_start).count();
       const auto path = distanceHeuristicCacheFilePath(
@@ -1062,7 +1081,7 @@ void NodeHybrid::precomputeDistanceHeuristic(
       RCLCPP_INFO(
         rclcpp::get_logger("nav2_smac_planner"),
         "Loaded SMAC distance heuristic table (%zu entries) from '%s' in %.1f ms.",
-        dist_heuristic_lookup_table.size(), path.string().c_str(), elapsed_ms);
+        loaded_entries, path.string().c_str(), elapsed_ms);
       return;
     }
     if (status == DistanceHeuristicCacheStatus::INVALID ||
@@ -1083,7 +1102,8 @@ void NodeHybrid::precomputeDistanceHeuristic(
   to[1] = 0.0;
   to[2] = 0.0;
   const int64_t half_dim = static_cast<int64_t>(lookup_table_dim) / 2;
-  const float angular_bin_size = 2.0f * static_cast<float>(M_PI) / static_cast<float>(dim_3_size);
+  const float angular_bin_size =
+    static_cast<float>(2.0 * M_PI / static_cast<float>(dim_3_size));
   size_t index = 0u;
 
   // Create a lookup table of Dubin/Reeds-Shepp distances in a window around the goal
@@ -1103,29 +1123,38 @@ void NodeHybrid::precomputeDistanceHeuristic(
       }
     }
   }
+  const double compute_ms =
+    duration_cast<duration<double, std::milli>>(steady_clock::now() - compute_start).count();
 
-  commit_table(computed, DistanceHeuristicLoadSource::COMPUTED);
+  bool saved_to_disk = false;
+  std::string save_detail;
+  if (use_disk_cache) {
+    saved_to_disk = saveDistanceHeuristicCache(
+      search_info.distance_heuristic_cache_dir, disk_key, computed, save_detail);
+  }
 
+  lock.lock();
+  commit_table_locked(computed, DistanceHeuristicLoadSource::COMPUTED);
   if (use_disk_cache) {
     markPersistAttemptedLocked(search_info.distance_heuristic_cache_dir, requested_key);
-    const double compute_ms =
-      duration_cast<duration<double, std::milli>>(steady_clock::now() - compute_start).count();
-    std::string detail;
+  }
+  const size_t computed_entries = dist_heuristic_lookup_table.size();
+  lock.unlock();
+
+  if (use_disk_cache) {
     const auto path = distanceHeuristicCacheFilePath(
       search_info.distance_heuristic_cache_dir, disk_key);
-    if (saveDistanceHeuristicCache(
-        search_info.distance_heuristic_cache_dir, disk_key, dist_heuristic_lookup_table, detail))
-    {
+    if (saved_to_disk) {
       RCLCPP_INFO(
         rclcpp::get_logger("nav2_smac_planner"),
         "Computed SMAC distance heuristic table (%zu entries) in %.1f ms and persisted to '%s'.",
-        dist_heuristic_lookup_table.size(), compute_ms, path.string().c_str());
+        computed_entries, compute_ms, path.string().c_str());
     } else {
       RCLCPP_WARN(
         rclcpp::get_logger("nav2_smac_planner"),
         "Failed to persist SMAC distance heuristic cache to '%s' (%s); "
         "continuing with in-memory table.",
-        path.string().c_str(), detail.c_str());
+        path.string().c_str(), save_detail.c_str());
     }
   }
 }

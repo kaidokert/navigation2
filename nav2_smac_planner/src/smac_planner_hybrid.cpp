@@ -756,6 +756,17 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
     return result;
   }
 
+  const auto cache_dir_parameter = std::find_if(
+    parameters.begin(), parameters.end(), [this](const rclcpp::Parameter & parameter) {
+      return parameter.get_name() == _name + ".distance_heuristic_cache_dir";
+    });
+  if (cache_dir_parameter != parameters.end()) {
+    result.successful = false;
+    result.reason = "distance_heuristic_cache_dir is configure-time only; "
+      "reconfigure the planner to change it";
+    return result;
+  }
+
   bool reinit_collision_checker = false;
   bool reinit_a_star = false;
   bool reinit_downsampler = false;
@@ -897,9 +908,6 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
             "valid options are MOORE, VON_NEUMANN, DUBIN, REEDS_SHEPP.",
             _motion_model_for_search.c_str());
         }
-      } else if (name == _name + ".distance_heuristic_cache_dir") {
-        reinit_a_star = true;
-        _search_info.distance_heuristic_cache_dir = parameter.as_string();
       }
     }
   }

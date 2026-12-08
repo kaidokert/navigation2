@@ -50,14 +50,14 @@ struct SearchInfo
   float analytic_expansion_max_cost{200.0};
   bool analytic_expansion_max_cost_override{false};
   std::string lattice_filepath;
-  // Directory for persisting precomputed SE(2) distance heuristic tables.
-  // Empty disables the disk cache.
-  std::string distance_heuristic_cache_dir;
   bool cache_obstacle_heuristic{false};
   bool allow_reverse_expansion{false};
   bool allow_primitive_interpolation{false};
   bool downsample_obstacle_heuristic{true};
   bool use_quadratic_cost_penalty{false};
+  // Directory for persisting precomputed SE(2) distance heuristic tables.
+  // Empty disables the disk cache. Appended last to preserve positional aggregate init.
+  std::string distance_heuristic_cache_dir;
 };
 
 /**
