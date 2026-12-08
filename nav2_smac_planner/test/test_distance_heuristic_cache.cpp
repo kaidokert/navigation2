@@ -170,6 +170,22 @@ void rewriteCacheHeader(
 
 TEST(DistanceHeuristicCacheTest, default_disabled_does_not_persist_or_load_disk)
 {
+  ScopedTempDir cwd_tmp("smac_dh_disabled_cwd");
+  struct ScopedCwd
+  {
+    std::filesystem::path prev;
+    explicit ScopedCwd(const std::filesystem::path & next)
+    : prev(std::filesystem::current_path())
+    {
+      std::filesystem::current_path(next);
+    }
+    ~ScopedCwd()
+    {
+      std::error_code ec;
+      std::filesystem::current_path(prev, ec);
+    }
+  } cwd_guard(cwd_tmp.path());
+
   NodeHybrid::clearDistanceHeuristicMemoryCache();
   SearchInfo info;
   info.minimum_turning_radius = 6.0f;
@@ -178,11 +194,24 @@ TEST(DistanceHeuristicCacheTest, default_disabled_does_not_persist_or_load_disk)
   unsigned int size_x = 100u;
   unsigned int size_y = 100u;
   unsigned int bins = 36u;
+  const DistanceHeuristicCacheKey key{25.0f, MotionModel::REEDS_SHEPP, bins, 6.0f};
+  EXPECT_TRUE(nav2_smac_planner::distanceHeuristicCacheFilePath("", key).empty());
+  std::vector<float> out;
+  std::string detail;
+  EXPECT_EQ(
+    nav2_smac_planner::loadDistanceHeuristicCache(
+      "", key, nav2_smac_planner::distanceHeuristicExpectedEntryCount(key), out, detail),
+    DistanceHeuristicCacheStatus::MISS);
+
   NodeHybrid::initMotionModel(MotionModel::REEDS_SHEPP, size_x, size_y, bins, info);
   NodeHybrid::precomputeDistanceHeuristic(25.0f, MotionModel::REEDS_SHEPP, bins, info);
   EXPECT_EQ(
     NodeHybrid::getLastDistanceHeuristicLoadSource(),
     NodeHybrid::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_TRUE(listFiles(cwd_tmp.path()).empty());
+  EXPECT_FALSE(
+    nav2_smac_planner::saveDistanceHeuristicCache(
+      "", key, NodeHybrid::dist_heuristic_lookup_table, detail));
   const float h_first = NodeHybrid::getDistanceHeuristic(
     NodeHybrid::Coordinates(53.0f, 52.0f, 4.0f),
     NodeHybrid::Coordinates(50.0f, 50.0f, 0.0f),
@@ -201,6 +230,7 @@ TEST(DistanceHeuristicCacheTest, default_disabled_does_not_persist_or_load_disk)
   EXPECT_EQ(
     NodeHybrid::getLastDistanceHeuristicLoadSource(),
     NodeHybrid::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_TRUE(listFiles(cwd_tmp.path()).empty());
   EXPECT_FLOAT_EQ(
     NodeHybrid::getDistanceHeuristic(
       NodeHybrid::Coordinates(53.0f, 52.0f, 4.0f),
@@ -546,11 +576,61 @@ TEST(DistanceHeuristicCacheTest, corrupt_or_mismatched_cache_falls_back_and_repa
     verify_fallback_and_repair("format version mismatch");
   }
 
-  // 6. Bad ompl_version with valid recomputed header_crc32.
+  // 6. Bad float_size with valid recomputed header_crc32.
+  {
+    rewriteCacheHeader(
+      cache_file, [](DistanceHeuristicCacheHeader & h) {
+        h.float_size = 8u;
+        recomputeHeaderCrc(h);
+      });
+    verify_fallback_and_repair("float size mismatch");
+  }
+
+  // 7. Bad ompl_version with valid recomputed header_crc32.
   {
     rewriteCacheHeader(
       cache_file, [](DistanceHeuristicCacheHeader & h) {
         h.ompl_version ^= 0x12345u;
+        recomputeHeaderCrc(h);
+      });
+    verify_fallback_and_repair("header key mismatch");
+  }
+
+  // 8. Bad dim_3_size with valid recomputed header_crc32.
+  {
+    rewriteCacheHeader(
+      cache_file, [bins](DistanceHeuristicCacheHeader & h) {
+        h.dim_3_size = bins + 1u;
+        recomputeHeaderCrc(h);
+      });
+    verify_fallback_and_repair("header key mismatch");
+  }
+
+  // 9. Bad lookup_table_dim_bits with valid recomputed header_crc32.
+  {
+    rewriteCacheHeader(
+      cache_file, [](DistanceHeuristicCacheHeader & h) {
+        h.lookup_table_dim_bits ^= 0x01u;
+        recomputeHeaderCrc(h);
+      });
+    verify_fallback_and_repair("header key mismatch");
+  }
+
+  // 10. Bad min_turning_radius_bits with valid recomputed header_crc32.
+  {
+    rewriteCacheHeader(
+      cache_file, [](DistanceHeuristicCacheHeader & h) {
+        h.min_turning_radius_bits ^= 0x01u;
+        recomputeHeaderCrc(h);
+      });
+    verify_fallback_and_repair("header key mismatch");
+  }
+
+  // 11. Bad entry_count with valid recomputed header_crc32.
+  {
+    rewriteCacheHeader(
+      cache_file, [](DistanceHeuristicCacheHeader & h) {
+        h.entry_count += 1u;
         recomputeHeaderCrc(h);
       });
     verify_fallback_and_repair("header key mismatch");
@@ -668,22 +748,123 @@ TEST(DistanceHeuristicCacheTest, unwritable_or_non_directory_cache_dir_degrades_
   EXPECT_EQ(listFiles(blocking_file).size(), 1u);
 
 #ifndef _WIN32
-  if (::geteuid() != 0) {
+  {
     const auto ro_dir = tmp.path() / "readonly";
     std::filesystem::create_directories(ro_dir);
+    ASSERT_EQ(::chmod(tmp.path().c_str(), 0755), 0);
     ASSERT_EQ(::chmod(ro_dir.c_str(), 0555), 0);
-    NodeHybrid::clearDistanceHeuristicMemoryCache();
-    SearchInfo info;
-    info.minimum_turning_radius = 6.0f;
-    info.distance_heuristic_cache_dir = ro_dir.string();
-    EXPECT_NO_THROW(
-      NodeHybrid::precomputeDistanceHeuristic(25.0f, MotionModel::REEDS_SHEPP, bins, info));
-    EXPECT_EQ(
-      NodeHybrid::getLastDistanceHeuristicLoadSource(),
-      NodeHybrid::DistanceHeuristicLoadSource::COMPUTED);
+
+    // When running as root (e.g. inside Docker CI), temporarily drop effective UID to nobody
+    // so the 0555 directory genuinely triggers EACCES on saveDistanceHeuristicCache.
+    struct ScopedEuid
+    {
+      uid_t orig{0};
+      bool dropped{false};
+      ScopedEuid()
+      : orig(::geteuid())
+      {
+        if (orig == 0) {
+          dropped = (::seteuid(65534) == 0);
+        }
+      }
+      ~ScopedEuid()
+      {
+        if (dropped) {
+          const int rc = ::seteuid(orig);
+          (void)rc;
+        }
+      }
+    } euid_guard;
+
+    if (::geteuid() != 0) {
+      NodeHybrid::clearDistanceHeuristicMemoryCache();
+      SearchInfo info;
+      info.minimum_turning_radius = 6.0f;
+      info.distance_heuristic_cache_dir = ro_dir.string();
+      EXPECT_NO_THROW(
+        NodeHybrid::precomputeDistanceHeuristic(25.0f, MotionModel::REEDS_SHEPP, bins, info));
+      EXPECT_EQ(
+        NodeHybrid::getLastDistanceHeuristicLoadSource(),
+        NodeHybrid::DistanceHeuristicLoadSource::COMPUTED);
+      EXPECT_TRUE(listFiles(ro_dir).empty());
+
+      const DistanceHeuristicCacheKey key{25.0f, MotionModel::REEDS_SHEPP, bins, 6.0f};
+      std::string detail;
+      EXPECT_FALSE(
+        nav2_smac_planner::saveDistanceHeuristicCache(
+          ro_dir.string(), key, NodeHybrid::dist_heuristic_lookup_table, detail));
+      EXPECT_FALSE(detail.empty());
+    }
+    if (euid_guard.dropped) {
+      ASSERT_EQ(::seteuid(euid_guard.orig), 0);
+      euid_guard.dropped = false;
+    }
     ::chmod(ro_dir.c_str(), 0755);
   }
 #endif
+}
+
+TEST(DistanceHeuristicCacheTest, init_motion_model_key_change_never_touches_disk_cache)
+{
+  ScopedTempDir tmp("smac_dh_init_motion");
+  const float dim = 25.0f;
+  unsigned int sx = 100u;
+  unsigned int sy = 100u;
+  unsigned int bins = 36u;
+
+  SearchInfo dubin_info;
+  dubin_info.minimum_turning_radius = 6.0f;
+  dubin_info.distance_heuristic_cache_dir = tmp.path().string();
+
+  // Persist a DUBIN table on disk, then poison one entry with a valid sentinel.
+  NodeHybrid::clearDistanceHeuristicMemoryCache();
+  NodeHybrid::initMotionModel(MotionModel::DUBIN, sx, sy, bins, dubin_info);
+  NodeHybrid::precomputeDistanceHeuristic(dim, MotionModel::DUBIN, bins, dubin_info);
+  const NodeHybrid::Coordinates query(53.0f, 52.0f, 4.0f);
+  const NodeHybrid::Coordinates goal(50.0f, 50.0f, 0.0f);
+  const float baseline_dubin_h = NodeHybrid::getDistanceHeuristic(query, goal, 1.0f);
+
+  const int floored = static_cast<int>(std::floor(dim / 2.0f));
+  const int ceiling = static_cast<int>(std::ceil(dim / 2.0f));
+  const size_t probe_idx = static_cast<size_t>(
+    ((3 + floored) * ceiling * static_cast<int>(bins)) +
+    (2 * static_cast<int>(bins)) + 4);
+  ASSERT_FLOAT_EQ(NodeHybrid::dist_heuristic_lookup_table[probe_idx], baseline_dubin_h);
+
+  const DistanceHeuristicCacheKey dubin_key{dim, MotionModel::DUBIN, bins, 6.0f};
+  const auto dubin_file = nav2_smac_planner::distanceHeuristicCacheFilePath(
+    tmp.path().string(), dubin_key);
+  const float sentinel_dubin_h = baseline_dubin_h + 0.375f;
+  rewriteValidCacheWithMutatedEntry(dubin_file, probe_idx, sentinel_dubin_h);
+
+  // Clear RAM and make REEDS_SHEPP active so DUBIN is NOT in RAM.
+  NodeHybrid::clearDistanceHeuristicMemoryCache();
+  SearchInfo rs_info;
+  rs_info.minimum_turning_radius = 6.0f;
+  NodeHybrid::initMotionModel(MotionModel::REEDS_SHEPP, sx, sy, bins, rs_info);
+  NodeHybrid::precomputeDistanceHeuristic(dim, MotionModel::REEDS_SHEPP, bins, rs_info);
+  ASSERT_FALSE(NodeHybrid::dist_heuristic_lookup_table.empty());
+
+  // initMotionModel with a differing key and cache_dir set must recompute in RAM without
+  // reading the sentinel file from disk (fails immediately if allow_disk_cache flips to true).
+  NodeHybrid::initMotionModel(MotionModel::DUBIN, sx, sy, bins, dubin_info);
+  EXPECT_EQ(
+    NodeHybrid::getLastDistanceHeuristicLoadSource(),
+    NodeHybrid::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_FLOAT_EQ(NodeHybrid::getDistanceHeuristic(query, goal, 1.0f), baseline_dubin_h);
+  EXPECT_NE(NodeHybrid::getDistanceHeuristic(query, goal, 1.0f), sentinel_dubin_h);
+
+  // Also verify initMotionModel does not write to disk when the cache file is absent.
+  std::filesystem::remove(dubin_file);
+  ASSERT_TRUE(listFiles(tmp.path()).empty());
+  NodeHybrid::clearDistanceHeuristicMemoryCache();
+  NodeHybrid::initMotionModel(MotionModel::REEDS_SHEPP, sx, sy, bins, rs_info);
+  NodeHybrid::precomputeDistanceHeuristic(dim, MotionModel::REEDS_SHEPP, bins, rs_info);
+  NodeHybrid::initMotionModel(MotionModel::DUBIN, sx, sy, bins, dubin_info);
+  EXPECT_EQ(
+    NodeHybrid::getLastDistanceHeuristicLoadSource(),
+    NodeHybrid::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_TRUE(listFiles(tmp.path()).empty());
 }
 
 TEST(DistanceHeuristicCacheTest, invalid_keys_and_bounds_are_rejected_cleanly)

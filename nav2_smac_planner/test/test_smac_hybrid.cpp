@@ -986,15 +986,85 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
       warm_plan.poses[i].pose.orientation.w, cold_plan.poses[i].pose.orientation.w);
   }
 
-  // Even if the table is evicted from RAM before createPlan(), planning must stay RAM-only
-  // and never touch the disk cache under the costmap lock.
+  // Even if the table is evicted from RAM before createPlan(), planning must stay RAM-only:
+  // it must neither write a missing cache file nor read a biased cache file on disk.
+  const nav2_smac_planner::DistanceHeuristicCacheKey key{
+    81.0f, nav2_smac_planner::MotionModel::REEDS_SHEPP, 36u, 12.0f};
+  const auto cache_file = nav2_smac_planner::distanceHeuristicCacheFilePath(
+    cache_dir.string(), key);
+  ASSERT_TRUE(std::filesystem::is_regular_file(cache_file));
+  const auto backup_cache_file = base_dir / "clean_cache_backup.bin";
+  std::filesystem::copy_file(cache_file, backup_cache_file);
+
+  // (a) Delete the cache file, clear RAM, plan -> cache_dir stays empty (no disk write).
+  std::filesystem::remove(cache_file);
+  ASSERT_EQ(count_regular_files(cache_dir), 0u);
   Node::clearDistanceHeuristicMemoryCache();
-  const nav_msgs::msg::Path evicted_plan = planner_warm->createPlan(start, goal, no_cancel);
-  ASSERT_EQ(evicted_plan.poses.size(), cold_plan.poses.size());
+  const nav_msgs::msg::Path evicted_write_plan = planner_warm->createPlan(start, goal, no_cancel);
+  ASSERT_EQ(evicted_write_plan.poses.size(), cold_plan.poses.size());
   EXPECT_EQ(
     Node::getLastDistanceHeuristicLoadSource(),
-    Node::DistanceHeuristicLoadSource::COMPUTED)
-    << "createPlan() must never read or write the disk cache even on a RAM miss";
+    Node::DistanceHeuristicLoadSource::COMPUTED);
+  EXPECT_EQ(count_regular_files(cache_dir), 0u)
+    << "createPlan() must not write to the disk cache even on a RAM miss";
+
+  // (b) Place a valid biased cache file on disk, clear RAM, plan -> createPlan() ignores it
+  //     and reproduces cold_plan (proving zero disk reads during planning).
+  std::filesystem::copy_file(backup_cache_file, cache_file);
+  {
+    std::ifstream in(cache_file, std::ios::binary);
+    ASSERT_TRUE(in.is_open());
+    nav2_smac_planner::DistanceHeuristicCacheHeader header{};
+    in.read(reinterpret_cast<char *>(&header), sizeof(header));
+    ASSERT_TRUE(static_cast<bool>(in));
+    std::vector<float> payload(static_cast<size_t>(header.entry_count));
+    in.read(
+      reinterpret_cast<char *>(payload.data()),
+      static_cast<std::streamsize>(payload.size() * sizeof(float)));
+    ASSERT_TRUE(static_cast<bool>(in));
+    in.close();
+
+    // Penalize relative x < 0 strongly while setting relative x >= 0 to 0 to steer search.
+    const size_t y_stride = 41u * 36u;
+    for (size_t xi = 0u; xi < 81u; ++xi) {
+      const float bias = (xi < 40u) ? 500.0f : 0.0f;
+      for (size_t offset = 0u; offset < y_stride; ++offset) {
+        payload[xi * y_stride + offset] = bias;
+      }
+    }
+    nav2_smac_planner::computeDistanceHeuristicChecksums(
+      payload.data(),
+      payload.size() * sizeof(float),
+      header.payload_crc32,
+      header.payload_fnv1a);
+    uint64_t ignored_fnv = 0u;
+    nav2_smac_planner::computeDistanceHeuristicChecksums(
+      &header,
+      offsetof(nav2_smac_planner::DistanceHeuristicCacheHeader, header_crc32),
+      header.header_crc32,
+      ignored_fnv);
+    std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
+    ASSERT_TRUE(out.is_open());
+    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
+    out.write(
+      reinterpret_cast<const char *>(payload.data()),
+      static_cast<std::streamsize>(payload.size() * sizeof(float)));
+    out.flush();
+    ASSERT_TRUE(static_cast<bool>(out));
+  }
+
+  Node::clearDistanceHeuristicMemoryCache();
+  const nav_msgs::msg::Path evicted_read_plan = planner_warm->createPlan(start, goal, no_cancel);
+  EXPECT_EQ(
+    Node::getLastDistanceHeuristicLoadSource(),
+    Node::DistanceHeuristicLoadSource::COMPUTED);
+  ASSERT_EQ(evicted_read_plan.poses.size(), cold_plan.poses.size());
+  for (size_t i = 0u; i < cold_plan.poses.size(); ++i) {
+    EXPECT_DOUBLE_EQ(
+      evicted_read_plan.poses[i].pose.position.x, cold_plan.poses[i].pose.position.x);
+    EXPECT_DOUBLE_EQ(
+      evicted_read_plan.poses[i].pose.position.y, cold_plan.poses[i].pose.position.y);
+  }
 
   planner_warm->deactivate();
   planner_warm->cleanup();
@@ -1039,54 +1109,8 @@ TEST(SmacTest, distance_heuristic_disk_cache_configure_reconfigure_and_plan_pari
   planner_reconf.reset();
   node_reconf.reset();
 
-  // 4. End-to-end falsifiability: biasing the valid on-disk lookup table changes createPlan().
-  const nav2_smac_planner::DistanceHeuristicCacheKey key{
-    81.0f, nav2_smac_planner::MotionModel::REEDS_SHEPP, 36u, 12.0f};
-  const auto cache_file = nav2_smac_planner::distanceHeuristicCacheFilePath(
-    cache_dir.string(), key);
-  ASSERT_TRUE(std::filesystem::is_regular_file(cache_file));
-  {
-    std::ifstream in(cache_file, std::ios::binary);
-    ASSERT_TRUE(in.is_open());
-    nav2_smac_planner::DistanceHeuristicCacheHeader header{};
-    in.read(reinterpret_cast<char *>(&header), sizeof(header));
-    ASSERT_TRUE(static_cast<bool>(in));
-    std::vector<float> payload(static_cast<size_t>(header.entry_count));
-    in.read(
-      reinterpret_cast<char *>(payload.data()),
-      static_cast<std::streamsize>(payload.size() * sizeof(float)));
-    ASSERT_TRUE(static_cast<bool>(in));
-    in.close();
-
-    // Penalize relative x < 0 strongly while setting relative x >= 0 to 0 to steer search.
-    const size_t y_stride = 41u * 36u;
-    for (size_t xi = 0u; xi < 81u; ++xi) {
-      const float bias = (xi < 40u) ? 500.0f : 0.0f;
-      for (size_t offset = 0u; offset < y_stride; ++offset) {
-        payload[xi * y_stride + offset] = bias;
-      }
-    }
-    nav2_smac_planner::computeDistanceHeuristicChecksums(
-      payload.data(),
-      payload.size() * sizeof(float),
-      header.payload_crc32,
-      header.payload_fnv1a);
-    uint64_t ignored_fnv = 0u;
-    nav2_smac_planner::computeDistanceHeuristicChecksums(
-      &header,
-      offsetof(nav2_smac_planner::DistanceHeuristicCacheHeader, header_crc32),
-      header.header_crc32,
-      ignored_fnv);
-    std::ofstream out(cache_file, std::ios::binary | std::ios::trunc);
-    ASSERT_TRUE(out.is_open());
-    out.write(reinterpret_cast<const char *>(&header), sizeof(header));
-    out.write(
-      reinterpret_cast<const char *>(payload.data()),
-      static_cast<std::streamsize>(payload.size() * sizeof(float)));
-    out.flush();
-    ASSERT_TRUE(static_cast<bool>(out));
-  }
-
+  // 4. End-to-end falsifiability: configuring a fresh planner with the exact same biased file
+  //    on disk DOES load it (DISK_CACHE) and measurably alters createPlan().
   Node::clearDistanceHeuristicMemoryCache();
   auto node_biased = make_node("SmacDiskCacheBiased", cache_dir.string(), true);
   auto planner_biased = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
