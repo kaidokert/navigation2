@@ -16,6 +16,7 @@
 #ifndef NAV2_SMAC_PLANNER__UTILS_HPP_
 #define NAV2_SMAC_PLANNER__UTILS_HPP_
 
+#include <cmath>
 #include <vector>
 #include <memory>
 #include <string>
@@ -84,19 +85,26 @@ inline double findCircumscribedCost(std::shared_ptr<nav2_costmap_2d::Costmap2DRO
     double circum_radius = costmap->getLayeredCostmap()->getCircumscribedRadius();
     double resolution = costmap->getCostmap()->getResolution();
     double inflation_radius = inflation_layer->getInflationRadius();
-    if (inflation_radius < circum_radius) {
+    // A cell's cost comes from the distance between cell centres. The pose can be half a cell
+    // diagonal from the middle of its cell and the obstacle cell reaches half a diagonal
+    // towards it, so the footprint can touch an obstacle whose cell is sqrt(2) cells farther
+    // than the circumscribed radius.
+    const double margin = std::sqrt(2.0) * resolution;
+    if (inflation_radius < circum_radius + margin) {
       RCLCPP_ERROR(
         rclcpp::get_logger("computeCircumscribedCost"),
-        "The inflation radius (%f) is smaller than the circumscribed radius (%f) "
+        "The inflation radius (%f) is smaller than the circumscribed radius (%f) plus "
+        "sqrt(2) cells (%f). "
         "If this is an SE2-collision checking plugin, it cannot use costmap potential "
         "field to speed up collision checking by only checking the full footprint "
         "when robot is within possibly-inscribed radius of an obstacle. This may "
         "significantly slow down planning times!",
-        inflation_radius, circum_radius);
+        inflation_radius, circum_radius, margin);
       result = 0.0;
       return result;
     }
-    result = static_cast<double>(inflation_layer->computeCost(circum_radius / resolution));
+    result = static_cast<double>(
+      inflation_layer->computeCost((circum_radius + margin) / resolution));
   } else {
     RCLCPP_WARN(
       rclcpp::get_logger("computeCircumscribedCost"),

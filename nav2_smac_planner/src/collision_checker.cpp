@@ -120,8 +120,10 @@ bool GridCollisionChecker::inCollision(
   }
 
   // Assumes setFootprint already set
+  // x and y are continuous cell coordinates: cell i covers [i, i + 1), as in
+  // Costmap2D::worldToMapContinuous() and getWorldCoords(). The pose is in cell floor(x).
   center_cost_ = static_cast<float>(costmap_->getCost(
-    static_cast<unsigned int>(x + 0.5f), static_cast<unsigned int>(y + 0.5f)));
+    static_cast<unsigned int>(x), static_cast<unsigned int>(y)));
 
   if (!footprint_is_radius_) {
     // if footprint, then we check for the footprint's points, but first see
@@ -143,10 +145,15 @@ bool GridCollisionChecker::inCollision(
     // if possible inscribed, need to check actual footprint pose.
     // Use precomputed oriented footprints are done on initialization,
     // offset by translation value to collision check
-    double wx, wy;
-    costmap_->mapToWorld(static_cast<double>(x), static_cast<double>(y), wx, wy);
+    // The footprint goes at the continuous pose the planner publishes (getWorldCoords()), not
+    // at the middle of its cell: Costmap2D::mapToWorld() takes cell indices and would drop
+    // the fractions. The heading is the nearest precomputed bin.
+    const double wx = costmap_->getOriginX() + static_cast<double>(x) * costmap_->getResolution();
+    const double wy = costmap_->getOriginY() + static_cast<double>(y) * costmap_->getResolution();
     geometry_msgs::msg::Point new_pt;
-    const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[angle_bin];
+    const size_t num_bins = oriented_footprints_.size();
+    const size_t bin = static_cast<size_t>(std::lround(angle_bin)) % num_bins;
+    const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[bin];
     nav2_costmap_2d::Footprint current_footprint;
     current_footprint.reserve(oriented_footprint.size());
     for (unsigned int i = 0; i < oriented_footprint.size(); ++i) {
