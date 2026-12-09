@@ -42,6 +42,17 @@ target_link_libraries(test_nodehybrid
   ${library_name}
 )
 
+# Test distance heuristic disk cache
+ament_add_gtest(test_distance_heuristic_cache
+  test_distance_heuristic_cache.cpp
+)
+ament_target_dependencies(test_distance_heuristic_cache
+  ${dependencies}
+)
+target_link_libraries(test_distance_heuristic_cache
+  ${library_name}
+)
+
 # Test NodeBasic
 ament_add_gtest(test_nodebasic
   test_nodebasic.cpp

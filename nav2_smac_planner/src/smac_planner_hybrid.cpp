@@ -22,6 +22,7 @@
 #include <cstdlib>
 
 #include "Eigen/Core"
+#include "nav2_smac_planner/distance_heuristic_cache.hpp"
 #include "nav2_smac_planner/smac_planner_hybrid.hpp"
 #include "nav2_core/planner_exceptions.hpp"
 
@@ -195,6 +196,10 @@ void SmacPlannerHybrid::configure(
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".lookup_table_size", rclcpp::ParameterValue(20.0));
   node->get_parameter(name + ".lookup_table_size", _lookup_table_size);
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".distance_heuristic_cache_dir", rclcpp::ParameterValue(std::string("")));
+  node->get_parameter(
+    name + ".distance_heuristic_cache_dir", _search_info.distance_heuristic_cache_dir);
 
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".debug_visualizations", rclcpp::ParameterValue(false));
@@ -752,6 +757,102 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
     return result;
   }
 
+  const auto cache_dir_parameter = std::find_if(
+    parameters.begin(), parameters.end(), [this](const rclcpp::Parameter & parameter) {
+      return parameter.get_name() == _name + ".distance_heuristic_cache_dir";
+    });
+  if (cache_dir_parameter != parameters.end()) {
+    result.successful = false;
+    result.reason = "distance_heuristic_cache_dir is configure-time only; "
+      "reconfigure the planner to change it";
+    return result;
+  }
+
+  // Validate candidate A* geometry before mutating live planner state or replacing _a_star.
+  {
+    bool cand_downsample = _downsample_costmap;
+    int cand_downsampling_factor = _downsampling_factor;
+    double cand_lookup_table_size = _lookup_table_size;
+    float cand_min_turning_radius = _minimum_turning_radius_global_coords;
+    unsigned int cand_angle_quantizations = _angle_quantizations;
+    MotionModel cand_motion_model = _motion_model;
+    bool affects_lookup = false;
+
+    for (const auto & parameter : parameters) {
+      const auto & type = parameter.get_type();
+      const auto & name = parameter.get_name();
+      if (type == ParameterType::PARAMETER_DOUBLE) {
+        if (name == _name + ".lookup_table_size") {
+          cand_lookup_table_size = parameter.as_double();
+          affects_lookup = true;
+        } else if (name == _name + ".minimum_turning_radius") {
+          cand_min_turning_radius = static_cast<float>(parameter.as_double());
+          affects_lookup = true;
+        } else if (name == "resolution") {
+          affects_lookup = true;
+        }
+      } else if (type == ParameterType::PARAMETER_BOOL) {
+        if (name == _name + ".downsample_costmap") {
+          cand_downsample = parameter.as_bool();
+          affects_lookup = true;
+        }
+      } else if (type == ParameterType::PARAMETER_INTEGER) {
+        if (name == _name + ".downsampling_factor") {
+          if (parameter.as_int() <= 0) {
+            result.successful = false;
+            result.reason = "downsampling_factor must be positive";
+            return result;
+          }
+          cand_downsampling_factor = static_cast<int>(parameter.as_int());
+          affects_lookup = true;
+        } else if (name == _name + ".angle_quantization_bins") {
+          if (parameter.as_int() <= 0) {
+            result.successful = false;
+            result.reason = "angle_quantization_bins must be positive";
+            return result;
+          }
+          cand_angle_quantizations = static_cast<unsigned int>(parameter.as_int());
+          affects_lookup = true;
+        }
+      } else if (type == ParameterType::PARAMETER_STRING) {
+        if (name == _name + ".motion_model_for_search") {
+          cand_motion_model = fromString(parameter.as_string());
+          affects_lookup = true;
+        }
+      }
+    }
+
+    if (affects_lookup) {
+      const int eff_factor = cand_downsample ? cand_downsampling_factor : 1;
+      const double eff_res = _costmap->getResolution() * eff_factor;
+      if (!std::isfinite(cand_lookup_table_size) || cand_lookup_table_size < 0.0 ||
+        !std::isfinite(eff_res) || eff_res <= 0.0)
+      {
+        result.successful = false;
+        result.reason = "lookup_table_size must be finite and non-negative";
+        return result;
+      }
+      float cand_dim = static_cast<float>(cand_lookup_table_size) / static_cast<float>(eff_res);
+      if (!std::isfinite(cand_dim) || cand_dim > 16777214.0f) {
+        result.successful = false;
+        result.reason = "lookup_table_size overflows distance heuristic table bounds";
+        return result;
+      }
+      cand_dim = static_cast<float>(static_cast<int>(cand_dim));
+      if (static_cast<int>(cand_dim) % 2 == 0) {
+        cand_dim += 1.0f;
+      }
+      const float cand_radius_cells = static_cast<float>(cand_min_turning_radius / eff_res);
+      const DistanceHeuristicCacheKey cand_key{
+        cand_dim, cand_motion_model, cand_angle_quantizations, cand_radius_cells};
+      if (distanceHeuristicExpectedEntryCount(cand_key) == 0u) {
+        result.successful = false;
+        result.reason = "invalid distance heuristic lookup table parameters";
+        return result;
+      }
+    }
+  }
+
   bool reinit_collision_checker = false;
   bool reinit_a_star = false;
   bool reinit_downsampler = false;
@@ -927,10 +1028,10 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
 
     auto node = _node.lock();
 
-    // Re-Initialize A* template
+    // Re-Initialize A* template into a local instance before publishing.
     if (reinit_a_star) {
-      _a_star = std::make_unique<AStarAlgorithm<NodeHybrid>>(_motion_model, _search_info);
-      _a_star->initialize(
+      auto new_a_star = std::make_unique<AStarAlgorithm<NodeHybrid>>(_motion_model, _search_info);
+      new_a_star->initialize(
         _allow_unknown,
         _max_iterations,
         _max_on_approach_iterations,
@@ -938,6 +1039,7 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
         _max_planning_time,
         _lookup_table_dim,
         _angle_quantizations);
+      _a_star = std::move(new_a_star);
     }
 
     // Re-Initialize costmap downsampler
