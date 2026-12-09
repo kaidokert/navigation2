@@ -398,7 +398,92 @@ TEST(collision_footprint, skip_threshold_covers_cell_quantisation)
       circumscribed / resolution));
   EXPECT_TRUE(collision_checker.inCollision(40.45f, 40.45f, 0.0f, false));
 
-  // Well clear of the obstacle the footprint test is still skipped: the cost stays the cell's
-  EXPECT_FALSE(collision_checker.inCollision(30.45f, 40.45f, 0.0f, false));
+  // The threshold is the cost sqrt(2) cells outside the circumscribed radius, no less: a pose
+  // anywhere in its cell and an obstacle point anywhere in its cell are each up to half a
+  // cell diagonal from their cell centres.
+  const float threshold = nav2_smac_planner::findCircumscribedCost(costmap_ros);
+  EXPECT_FLOAT_EQ(
+    threshold, static_cast<float>(inflation->computeCost(
+      circumscribed / resolution + std::sqrt(2.0))));
+
+  // The footprint test is still skipped where the cell's cost is below the threshold: a
+  // lethal cell written under the footprint without its inflation goes unseen there.
+  costmap->setCost(25, 70, LETHAL_OBSTACLE);  // on the front edge, 14.8 cells ahead of 10.5
+  ASSERT_LT(static_cast<float>(costmap->getCost(10, 70)), threshold);
+  EXPECT_FALSE(collision_checker.inCollision(10.5f, 70.5f, 0.0f, false));
+  collision_checker.setFootprint(costmap_ros->getRobotFootprint(), false, 0.0);
+  EXPECT_TRUE(collision_checker.inCollision(10.5f, 70.5f, 0.0f, false));
+
+  // An inflation radius that reaches the circumscribed radius but not the cell margin cannot
+  // give a threshold: every pose gets the footprint test (threshold 0).
+  ASSERT_GT(0.37, circumscribed + std::sqrt(2.0) * resolution);
+  costmap_ros->getLayeredCostmap()->resizeMap(100, 100, 0.05, 0.0, 0.0);
+  ASSERT_LT(0.37, circumscribed + std::sqrt(2.0) * 0.05);
+  ASSERT_GT(0.37, circumscribed);
+  EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros), 0.0f);
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
+TEST(collision_footprint, footprint_placement_uses_both_axes_and_the_map_origin)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("testPlacement");
+  // 2 cm cells, origin away from zero
+  nav2_costmap_2d::Costmap2D * costmap = new nav2_costmap_2d::Costmap2D(
+    100, 100, 0.02, -3.0, 7.0, 0);
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>();
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  {
+    auto costmap_ros_mutable = costmap_ros->getCostmap();
+    std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(costmap_ros_mutable->getMutex()));
+    *costmap_ros_mutable = *costmap;
+  }
+  delete costmap;
+  // Left edge 0.105 m from the pose: 5.25 cells. A lethal cell 5 rows up, a little ahead.
+  costmap_ros->getCostmap()->setCost(52, 55, LETHAL_OBSTACLE);
+  nav2_smac_planner::GridCollisionChecker collision_checker(costmap_ros, 72, node);
+  collision_checker.setFootprint(rectangle(0.02, 0.10, 0.105), false, 0.0);
+
+  // From y 50.05 the left edge is at 55.30 and from 49.80 at 55.05, both inside row 55; from
+  // 49.70 it is at 54.95, short of it. Placed at the middle of the pose's cell the first
+  // would read 55.75 and the other two 54.75.
+  EXPECT_TRUE(collision_checker.inCollision(50.5f, 50.05f, 0.0f, false));
+  EXPECT_TRUE(collision_checker.inCollision(50.5f, 49.80f, 0.0f, false));
+  EXPECT_FALSE(collision_checker.inCollision(50.5f, 49.70f, 0.0f, false));
+  // Same pose row, mirrored: the right edge reaches down 5.25 cells
+  costmap_ros->getCostmap()->setCost(52, 55, FREE_SPACE);
+  costmap_ros->getCostmap()->setCost(52, 44, LETHAL_OBSTACLE);
+  EXPECT_TRUE(collision_checker.inCollision(50.5f, 50.20f, 0.0f, false));
+  EXPECT_FALSE(collision_checker.inCollision(50.5f, 50.30f, 0.0f, false));
+}
+
+TEST(collision_footprint, heading_bins_wrap_and_an_empty_footprint_is_not_indexed)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("testWrap");
+  nav2_costmap_2d::Costmap2D * costmap = new nav2_costmap_2d::Costmap2D(
+    100, 100, 0.02, 0.0, 0.0, 0);
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>();
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  {
+    auto costmap_ros_mutable = costmap_ros->getCostmap();
+    std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(costmap_ros_mutable->getMutex()));
+    *costmap_ros_mutable = *costmap;
+  }
+  delete costmap;
+  // Straight below the pose, 9 cells: reached only by a footprint heading -90 degrees
+  costmap_ros->getCostmap()->setCost(50, 41, LETHAL_OBSTACLE);
+  nav2_smac_planner::GridCollisionChecker collision_checker(costmap_ros, 72, node);
+  // A sliver: the footprint test walks the outline only
+  collision_checker.setFootprint(rectangle(0.02, 0.20, 0.005), false, 0.0);
+
+  EXPECT_TRUE(collision_checker.inCollision(50.5f, 50.5f, 54.0f, false));   // 270 degrees
+  EXPECT_TRUE(collision_checker.inCollision(50.5f, 50.5f, -18.0f, false));  // the same heading
+  EXPECT_TRUE(collision_checker.inCollision(50.5f, 50.5f, 126.0f, false));  // and once round
+  EXPECT_FALSE(collision_checker.inCollision(50.5f, 50.5f, -1.0f, false));  // bin 71: -5 degrees
+  EXPECT_FALSE(collision_checker.inCollision(50.5f, 50.5f, 0.0f, false));
+
+  // No footprint set: the pose's own cell decides, nothing is indexed
+  nav2_smac_planner::GridCollisionChecker empty(costmap_ros, 72, node);
+  empty.setFootprint(nav2_costmap_2d::Footprint{}, false, 0.0);
+  EXPECT_FALSE(empty.inCollision(50.5f, 50.5f, 0.0f, false));
+  EXPECT_TRUE(empty.inCollision(50.5f, 41.5f, 0.0f, false));
 }

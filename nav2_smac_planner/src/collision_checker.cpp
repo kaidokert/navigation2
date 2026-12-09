@@ -151,8 +151,15 @@ bool GridCollisionChecker::inCollision(
     const double wx = costmap_->getOriginX() + static_cast<double>(x) * costmap_->getResolution();
     const double wy = costmap_->getOriginY() + static_cast<double>(y) * costmap_->getResolution();
     geometry_msgs::msg::Point new_pt;
-    const size_t num_bins = oriented_footprints_.size();
-    const size_t bin = static_cast<size_t>(std::lround(angle_bin)) % num_bins;
+    const long num_bins = static_cast<long>(oriented_footprints_.size());
+    if (num_bins == 0) {
+      // No footprint was set: there is nothing to place, only the pose's own cell to go by
+      return center_cost_ >= INSCRIBED;
+    }
+    long bin = std::lround(angle_bin) % num_bins;
+    if (bin < 0) {
+      bin += num_bins;
+    }
     const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[bin];
     nav2_costmap_2d::Footprint current_footprint;
     current_footprint.reserve(oriented_footprint.size());
