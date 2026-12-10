@@ -354,7 +354,7 @@ TEST(collision_footprint, skip_threshold_covers_cell_quantisation)
     rclcpp::Parameter("plugins", std::vector<std::string>{"inflation_layer"}));
   costmap_ros->declare_parameter(
     "inflation_layer.plugin", std::string("nav2_costmap_2d::InflationLayer"));
-  costmap_ros->declare_parameter("inflation_layer.inflation_radius", 0.37);
+  costmap_ros->declare_parameter("inflation_layer.inflation_radius", 0.38);
   costmap_ros->declare_parameter("inflation_layer.cost_scaling_factor", 6.0);
   costmap_ros->set_parameter(
     rclcpp::Parameter(
@@ -401,13 +401,13 @@ TEST(collision_footprint, skip_threshold_covers_cell_quantisation)
       circumscribed / resolution));
   EXPECT_TRUE(collision_checker.inCollision(40.45f, 40.45f, 0.0f, false));
 
-  // The threshold is the cost sqrt(2) cells outside the circumscribed radius, no less: a pose
-  // anywhere in its cell and an obstacle point anywhere in its cell are each up to half a
-  // cell diagonal from their cell centres.
+  // The threshold is the cost sqrt(2) + 0.5 cells outside the circumscribed radius, no less:
+  // a pose anywhere in its cell and an obstacle point anywhere in its cell are each up to
+  // half a cell diagonal from their cell centres, and the outline walk strays half a cell.
   const float threshold = nav2_smac_planner::findCircumscribedCost(costmap_ros);
   EXPECT_FLOAT_EQ(
     threshold, static_cast<float>(inflation->computeCost(
-      circumscribed / resolution + std::sqrt(2.0))));
+      circumscribed / resolution + std::sqrt(2.0) + 0.5)));
 
   // The footprint test is still skipped where the cell's cost is below the threshold: a
   // lethal cell written under the footprint without its inflation goes unseen there.
@@ -419,10 +419,10 @@ TEST(collision_footprint, skip_threshold_covers_cell_quantisation)
 
   // An inflation radius that reaches the circumscribed radius but not the cell margin cannot
   // give a threshold: every pose gets the footprint test (threshold 0).
-  ASSERT_GT(0.37, circumscribed + std::sqrt(2.0) * resolution);
+  ASSERT_GT(0.38, circumscribed + (std::sqrt(2.0) + 0.5) * resolution);
   costmap_ros->getLayeredCostmap()->resizeMap(100, 100, 0.05, 0.0, 0.0);
-  ASSERT_LT(0.37, circumscribed + std::sqrt(2.0) * 0.05);
-  ASSERT_GT(0.37, circumscribed);
+  ASSERT_LT(0.38, circumscribed + std::sqrt(2.0) * 0.05);
+  ASSERT_GT(0.38, circumscribed);
   EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros), 0.0f);
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
@@ -555,21 +555,23 @@ TEST(collision_footprint, any_heading_maps_to_one_bin_and_a_heading_that_is_no_n
   EXPECT_FALSE(collision_checker.inCollision(10.5f, 10.5f, 0.0f, false));
 }
 
-// A costmap with an inflation layer and the 27 cm wide footprint with 2 cm padding, 2 cm cells
-static std::shared_ptr<nav2_costmap_2d::Costmap2DROS> inflatedCostmap(const std::string & name)
+// A costmap with an inflation layer and 2 cm cells; by default the 27 cm wide footprint with
+// 2 cm padding
+static std::shared_ptr<nav2_costmap_2d::Costmap2DROS> inflatedCostmap(
+  const std::string & name,
+  const std::string & footprint =
+  "[[0.276,0.135],[0.276,-0.135],[-0.050,-0.135],[-0.050,0.135]]",
+  double padding = 0.02, double inflation_radius = 0.38, double cost_scaling = 6.0)
 {
   auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(name, "", name, true);
   costmap_ros->set_parameter(
     rclcpp::Parameter("plugins", std::vector<std::string>{"inflation_layer"}));
   costmap_ros->declare_parameter(
     "inflation_layer.plugin", std::string("nav2_costmap_2d::InflationLayer"));
-  costmap_ros->declare_parameter("inflation_layer.inflation_radius", 0.37);
-  costmap_ros->declare_parameter("inflation_layer.cost_scaling_factor", 6.0);
-  costmap_ros->set_parameter(
-    rclcpp::Parameter(
-      "footprint",
-      std::string("[[0.276,0.135],[0.276,-0.135],[-0.050,-0.135],[-0.050,0.135]]")));
-  costmap_ros->set_parameter(rclcpp::Parameter("footprint_padding", 0.02));
+  costmap_ros->declare_parameter("inflation_layer.inflation_radius", inflation_radius);
+  costmap_ros->declare_parameter("inflation_layer.cost_scaling_factor", cost_scaling);
+  costmap_ros->set_parameter(rclcpp::Parameter("footprint", footprint));
+  costmap_ros->set_parameter(rclcpp::Parameter("footprint_padding", padding));
   EXPECT_EQ(
     costmap_ros->on_configure(rclcpp_lifecycle::State()),
     nav2_util::CallbackReturn::SUCCESS);
@@ -622,6 +624,40 @@ TEST(collision_footprint, skip_margin_is_needed_in_full_at_a_cell_corner)
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
+TEST(collision_footprint, skip_margin_covers_the_cells_the_outline_walk_passes_through)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("testWalk");
+  // A footprint with a short chamfer at its rear right corner, on the circumscribed circle
+  auto costmap_ros = inflatedCostmap(
+    "walk_map",
+    "[[0.30,0.26],[0.30,-0.26],[-0.4601,-0.2601],[-0.4801,-0.2201],[-0.46,0.26]]",
+    0.0, 0.60, 3.0);
+  auto costmap = costmap_ros->getCostmap();
+  const auto inflation = nav2_costmap_2d::InflationLayer::getInflationLayer(costmap_ros);
+  ASSERT_NE(inflation, nullptr);
+  const double cells_to_corner =
+    costmap_ros->getLayeredCostmap()->getCircumscribedRadius() / costmap->getResolution();
+
+  // From (50.0, 50.0) the chamfer's ends are in cells (26, 36) and (25, 38). The line walked
+  // between them passes through (25, 37), which the chamfer itself stays clear of, 28.18
+  // cells from the pose's cell: more than sqrt(2) cells past the circumscribed radius.
+  paintLethalCell(costmap_ros, 25, 37);
+  ASSERT_GT(std::hypot(25.0, 13.0), cells_to_corner + std::sqrt(2.0));
+  ASSERT_LT(std::hypot(25.0, 13.0), cells_to_corner + std::sqrt(2.0) + 0.5);
+  ASSERT_LT(
+    costmap->getCost(50, 50), inflation->computeCost(cells_to_corner + std::sqrt(2.0)));
+
+  nav2_smac_planner::GridCollisionChecker collision_checker(costmap_ros, 72, node);
+  collision_checker.setFootprint(costmap_ros->getRobotFootprint(), false, 0.0);
+  ASSERT_TRUE(collision_checker.inCollision(50.0f, 50.0f, 0.0f, false));   // the footprint test
+  // and the threshold does not skip it
+  collision_checker.setFootprint(
+    costmap_ros->getRobotFootprint(), false,
+    nav2_smac_planner::findCircumscribedCost(costmap_ros));
+  EXPECT_TRUE(collision_checker.inCollision(50.0f, 50.0f, 0.0f, false));
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
 TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
 {
   auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("testDownsampled");
@@ -648,12 +684,12 @@ TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
   }
   ASSERT_EQ(coarse.getCost(20, 15), LETHAL_OBSTACLE);
 
-  // The margin is sqrt(2) cells of the searched grid: at 4 cm the 0.37 m inflation radius
-  // no longer reaches it and there is no threshold. A search resolution finer than the
-  // costmap's own is the costmap's.
+  // The margin is sqrt(2) + 0.5 cells of the searched grid: at 4 cm the 0.38 m inflation
+  // radius no longer reaches it and there is no threshold. A search resolution finer than
+  // the costmap's own is the costmap's.
   const float fine_threshold = nav2_smac_planner::findCircumscribedCost(costmap_ros);
   ASSERT_GT(fine_threshold, 0.0f);
-  ASSERT_LT(0.37, circumscribed + std::sqrt(2.0) * 0.04);
+  ASSERT_LT(0.38, circumscribed + std::sqrt(2.0) * 0.04);
   EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros, 0.04), 0.0);
   EXPECT_FLOAT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros, 0.01), fine_threshold);
   EXPECT_FLOAT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros, 0.02), fine_threshold);
@@ -672,9 +708,10 @@ TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
 
   // With an inflation radius that reaches the coarse margin the threshold is the cost that far out
   costmap_ros->getLayeredCostmap()->resizeMap(100, 100, 0.005, 0.0, 0.0);
-  ASSERT_GT(0.37, circumscribed + std::sqrt(2.0) * 0.02);
+  ASSERT_GT(0.38, circumscribed + (std::sqrt(2.0) + 0.5) * 0.02);
   EXPECT_FLOAT_EQ(
     nav2_smac_planner::findCircumscribedCost(costmap_ros, 0.02),
-    static_cast<float>(inflation->computeCost((circumscribed + std::sqrt(2.0) * 0.02) / 0.005)));
+    static_cast<float>(inflation->computeCost(
+      (circumscribed + (std::sqrt(2.0) + 0.5) * 0.02) / 0.005)));
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }

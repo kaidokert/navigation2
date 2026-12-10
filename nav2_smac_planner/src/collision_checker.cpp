@@ -62,7 +62,7 @@ void GridCollisionChecker::setFootprint(
       logger_, *clock_, 30000,
       "Inflation layer either not found or inflation is not set sufficiently for "
       "optimized non-circular collision checking capabilities. Set the inflation radius to at "
-      "least the footprint's circumscribed radius plus sqrt(2) cells of the grid the planner "
+      "least the footprint's circumscribed radius plus sqrt(2) + 0.5 cells of the grid the planner "
       "searches. Until then every searched pose gets the full footprint test, which "
       "substantially impacts run-time performance.");
   }

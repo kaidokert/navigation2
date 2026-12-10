@@ -105,18 +105,18 @@ inline double findCircumscribedCost(
     // cells: one inside the searched cell the pose is in, one inside the searched cell the
     // footprint touches. Each can be half a searched-cell diagonal from the point it stands
     // for, so the footprint can reach an occupied searched cell from sqrt(2) searched cells
-    // farther than the circumscribed radius. Beyond that no point of the footprint polygon
-    // lies in an occupied cell.
-    // The footprint test itself walks cell-to-cell lines between the vertices' cells, which
-    // can pass through a cell the polygon does not reach (up to half a cell outside a short
-    // edge near the circumscribed circle). Such a cell is not covered by this margin: a pose
-    // skipped here is free of it, where the walked test would have called it a collision.
-    const double margin = std::sqrt(2.0) * searched;
+    // farther than the circumscribed radius.
+    // The footprint test does not test the polygon itself: it walks a cell-to-cell line
+    // between the cells of neighbouring vertices, and such a line passes through cells up to
+    // half a cell to the side of the straight line between the two cell centres. So the test
+    // can report a cell half a cell farther out again. With sqrt(2) + 0.5 searched cells no
+    // pose that is skipped would have failed the footprint test.
+    const double margin = (std::sqrt(2.0) + 0.5) * searched;
     if (inflation_radius < circum_radius + margin) {
       RCLCPP_ERROR_THROTTLE(
         rclcpp::get_logger("computeCircumscribedCost"), throttle_clock, 30000,
         "The inflation radius (%f) is smaller than the circumscribed radius (%f) plus "
-        "sqrt(2) searched cells (%f). "
+        "sqrt(2) + 0.5 searched cells (%f). "
         "If this is an SE2-collision checking plugin, it cannot use costmap potential "
         "field to speed up collision checking by only checking the full footprint "
         "when robot is within possibly-inscribed radius of an obstacle. This may "
