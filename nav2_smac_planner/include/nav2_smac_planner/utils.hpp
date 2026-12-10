@@ -16,6 +16,7 @@
 #ifndef NAV2_SMAC_PLANNER__UTILS_HPP_
 #define NAV2_SMAC_PLANNER__UTILS_HPP_
 
+#include <cmath>
 #include <vector>
 #include <memory>
 #include <string>
@@ -70,13 +71,19 @@ inline geometry_msgs::msg::Quaternion getWorldOrientation(
 * @brief Find the min cost of the inflation decay function for which the robot MAY be
 * in collision in any orientation
 * @param costmap Costmap2DROS to get minimum inscribed cost (e.g. 128 in inflation layer documentation)
+* @param search_resolution Cell size (m) of the grid the collision checker runs on, when it is a
+* downsampled copy of the costmap; 0 for the costmap's own grid
 * @return double circumscribed cost, any higher than this and need to do full footprint collision checking
 * since some element of the robot could be in collision
 */
-inline double findCircumscribedCost(std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap)
+inline double findCircumscribedCost(
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap,
+  const double search_resolution = 0.0)
 {
   double result = -1.0;
   std::vector<std::shared_ptr<nav2_costmap_2d::Layer>>::iterator layer;
+  // These are configuration problems, reported on every plan request: say them twice a minute
+  static rclcpp::Clock throttle_clock(RCL_STEADY_TIME);
 
   // check if the costmap has an inflation layer
   const auto inflation_layer = nav2_costmap_2d::InflationLayer::getInflationLayer(costmap);
@@ -84,22 +91,45 @@ inline double findCircumscribedCost(std::shared_ptr<nav2_costmap_2d::Costmap2DRO
     double circum_radius = costmap->getLayeredCostmap()->getCircumscribedRadius();
     double resolution = costmap->getCostmap()->getResolution();
     double inflation_radius = inflation_layer->getInflationRadius();
-    if (inflation_radius < circum_radius) {
-      RCLCPP_ERROR(
-        rclcpp::get_logger("computeCircumscribedCost"),
-        "The inflation radius (%f) is smaller than the circumscribed radius (%f) "
+    if (!(resolution > 0.0)) {
+      RCLCPP_ERROR_THROTTLE(
+        rclcpp::get_logger("computeCircumscribedCost"), throttle_clock, 30000,
+        "Costmap resolution %f is not positive: no cost threshold for skipping the footprint "
+        "test.", resolution);
+      return 0.0;
+    }
+    // The grid the planner tests collisions on: the costmap's own, or a coarser downsampled
+    // one whose cells each hold the highest cost of the costmap cells they cover.
+    const double searched = search_resolution > resolution ? search_resolution : resolution;
+    // The cost a pose is judged by comes from the distance between the centres of two costmap
+    // cells: one inside the searched cell the pose is in, one inside the searched cell the
+    // footprint touches. Each can be half a searched-cell diagonal from the point it stands
+    // for, so the footprint can reach an occupied searched cell from sqrt(2) searched cells
+    // farther than the circumscribed radius.
+    // The footprint test does not test the polygon itself: it walks a cell-to-cell line
+    // between the cells of neighbouring vertices, and such a line passes through cells up to
+    // half a cell to the side of the straight line between the two cell centres. So the test
+    // can report a cell half a cell farther out again. With sqrt(2) + 0.5 searched cells no
+    // pose that is skipped would have failed the footprint test.
+    const double margin = (std::sqrt(2.0) + 0.5) * searched;
+    if (inflation_radius < circum_radius + margin) {
+      RCLCPP_ERROR_THROTTLE(
+        rclcpp::get_logger("computeCircumscribedCost"), throttle_clock, 30000,
+        "The inflation radius (%f) is smaller than the circumscribed radius (%f) plus "
+        "sqrt(2) + 0.5 searched cells (%f). "
         "If this is an SE2-collision checking plugin, it cannot use costmap potential "
         "field to speed up collision checking by only checking the full footprint "
         "when robot is within possibly-inscribed radius of an obstacle. This may "
         "significantly slow down planning times!",
-        inflation_radius, circum_radius);
+        inflation_radius, circum_radius, margin);
       result = 0.0;
       return result;
     }
-    result = static_cast<double>(inflation_layer->computeCost(circum_radius / resolution));
+    result = static_cast<double>(
+      inflation_layer->computeCost((circum_radius + margin) / resolution));
   } else {
-    RCLCPP_WARN(
-      rclcpp::get_logger("computeCircumscribedCost"),
+    RCLCPP_WARN_THROTTLE(
+      rclcpp::get_logger("computeCircumscribedCost"), throttle_clock, 30000,
       "No inflation layer found in costmap configuration. "
       "If this is an SE2-collision checking plugin, it cannot use costmap potential "
       "field to speed up collision checking by only checking the full footprint "

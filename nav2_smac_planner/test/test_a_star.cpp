@@ -371,7 +371,9 @@ TEST(AStarTest, test_a_star_lattice)
   EXPECT_TRUE(a_star.createPath(path, num_it, tolerance, dummy_cancel_checker));
 
   // check path is the right size and collision free
-  EXPECT_EQ(num_it, 22);
+  // (26 iterations since the collision check reads the cell the pose is in; 22 when it
+  // read the cell at x + 0.5, y + 0.5)
+  EXPECT_EQ(num_it, 26);
   EXPECT_GT(path.size(), 45u);
   for (unsigned int i = 0; i != path.size(); i++) {
     EXPECT_EQ(costmapA->getCost(path[i].x, path[i].y), 0);

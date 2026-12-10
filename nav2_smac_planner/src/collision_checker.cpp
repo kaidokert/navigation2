@@ -57,14 +57,14 @@ void GridCollisionChecker::setFootprint(
   const double & possible_collision_cost)
 {
   possible_collision_cost_ = static_cast<float>(possible_collision_cost);
-  if (possible_collision_cost_ <= 0.0f) {
+  if (possible_collision_cost_ <= 0.0f && !radius && clock_) {
     RCLCPP_ERROR_THROTTLE(
-      logger_, *clock_, 1000,
+      logger_, *clock_, 30000,
       "Inflation layer either not found or inflation is not set sufficiently for "
-      "optimized non-circular collision checking capabilities. It is HIGHLY recommended to set"
-      " the inflation radius to be at MINIMUM half of the robot's largest cross-section. See "
-      "github.com/ros-planning/navigation2/tree/main/nav2_smac_planner#potential-fields"
-      " for full instructions. This will substantially impact run-time performance.");
+      "optimized non-circular collision checking capabilities. Set the inflation radius to at "
+      "least the footprint's circumscribed radius plus sqrt(2) + 0.5 cells of the grid the planner "
+      "searches. Until then every searched pose gets the full footprint test, which "
+      "substantially impacts run-time performance.");
   }
 
   footprint_is_radius_ = radius;
@@ -80,6 +80,11 @@ void GridCollisionChecker::setFootprint(
   }
 
   oriented_footprints_.clear();
+  if (footprint.empty()) {
+    // Nothing to orient: inCollision() then goes by the pose's own cell alone
+    unoriented_footprint_ = footprint;
+    return;
+  }
   oriented_footprints_.reserve(angles_.size());
   double sin_th, cos_th;
   geometry_msgs::msg::Point new_pt;
@@ -118,10 +123,32 @@ bool GridCollisionChecker::inCollision(
   {
     return true;
   }
+  // A downsampled copy of the map ends on a whole coarse cell, which can reach past the last
+  // row or column of the map itself: a pose there is off the map.
+  if (costmap_ros_) {
+    const nav2_costmap_2d::Costmap2D * map = costmap_ros_->getCostmap();
+    if (map != costmap_ && map != nullptr) {
+      const double cell = costmap_->getResolution();
+      const double wx = costmap_->getOriginX() + static_cast<double>(x) * cell;
+      const double wy = costmap_->getOriginY() + static_cast<double>(y) * cell;
+      if (wx < map->getOriginX() || wy < map->getOriginY() ||
+        wx >= map->getOriginX() + map->getSizeInCellsX() * map->getResolution() ||
+        wy >= map->getOriginY() + map->getSizeInCellsY() * map->getResolution())
+      {
+        return true;
+      }
+    }
+  }
+  // A heading that is not a number has no footprint to test
+  if (!footprint_is_radius_ && !std::isfinite(angle_bin)) {
+    return true;
+  }
 
   // Assumes setFootprint already set
+  // x and y are continuous cell coordinates: cell i covers [i, i + 1), as in
+  // Costmap2D::worldToMapContinuous() and getWorldCoords(). The pose is in cell floor(x).
   center_cost_ = static_cast<float>(costmap_->getCost(
-    static_cast<unsigned int>(x + 0.5f), static_cast<unsigned int>(y + 0.5f)));
+    static_cast<unsigned int>(x), static_cast<unsigned int>(y)));
 
   if (!footprint_is_radius_) {
     // if footprint, then we check for the footprint's points, but first see
@@ -143,10 +170,25 @@ bool GridCollisionChecker::inCollision(
     // if possible inscribed, need to check actual footprint pose.
     // Use precomputed oriented footprints are done on initialization,
     // offset by translation value to collision check
-    double wx, wy;
-    costmap_->mapToWorld(static_cast<double>(x), static_cast<double>(y), wx, wy);
+    // The footprint goes at the continuous pose the planner publishes (getWorldCoords()), not
+    // at the middle of its cell: Costmap2D::mapToWorld() takes cell indices and would drop
+    // the fractions. The heading is the nearest precomputed bin.
+    const double wx = costmap_->getOriginX() + static_cast<double>(x) * costmap_->getResolution();
+    const double wy = costmap_->getOriginY() + static_cast<double>(y) * costmap_->getResolution();
     geometry_msgs::msg::Point new_pt;
-    const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[angle_bin];
+    const int num_bins = static_cast<int>(oriented_footprints_.size());
+    if (num_bins == 0) {
+      // No footprint was set: there is nothing to place. The pose's own cell was checked above.
+      return false;
+    }
+    // Wrap before rounding, in floating point: any finite heading lands in [0, num_bins), and
+    // the two names of one heading (-0.5 and num_bins - 0.5) round to the same bin.
+    double wrapped = std::fmod(static_cast<double>(angle_bin), static_cast<double>(num_bins));
+    if (wrapped < 0.0) {
+      wrapped += static_cast<double>(num_bins);
+    }
+    const int bin = static_cast<int>(std::floor(wrapped + 0.5)) % num_bins;
+    const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[bin];
     nav2_costmap_2d::Footprint current_footprint;
     current_footprint.reserve(oriented_footprint.size());
     for (unsigned int i = 0; i < oriented_footprint.size(); ++i) {
@@ -195,8 +237,9 @@ float GridCollisionChecker::getCost()
 
 bool GridCollisionChecker::outsideRange(const unsigned int & max, const float & value)
 {
-  return !std::isfinite(value) || value < 0.0f ||
-         value >= static_cast<float>(max) - 0.5f;
+  // Continuous cell coordinates: cell i covers [i, i + 1), so the map covers [0, max), as in
+  // Costmap2D::worldToMapContinuous()
+  return !std::isfinite(value) || value < 0.0f || value >= static_cast<float>(max);
 }
 
 }  // namespace nav2_smac_planner

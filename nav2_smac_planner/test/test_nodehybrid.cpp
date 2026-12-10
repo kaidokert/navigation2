@@ -37,18 +37,25 @@ RclCppFixture g_rclcppfixture;
 
 TEST(NodeHybridTest, changed_continuous_pose_invalidates_collision_cache)
 {
-  // Both poses occupy discretized x/y/heading index (21, 24, 0), but this
-  // revision's checker rounds the reference cell with x + 0.5. Its actual
-  // clear/blocked results must not be replaced by a cached result for the index.
+  // Both poses occupy discretized x/y/heading index (21, 24, 0) and the same free cell, but
+  // the footprint is placed at the continuous pose: its front edge, 0.6 cells ahead, reaches
+  // the lethal cell only from the second pose. The actual clear/blocked results must not be
+  // replaced by a cached result for the index.
   nav2_costmap_2d::Costmap2D grid(60, 60, 0.02, 0.0, 0.0, 0);
   grid.setCost(22, 24, nav2_costmap_2d::LETHAL_OBSTACLE);
   auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("pose_cache_regression");
   nav2_smac_planner::GridCollisionChecker checker(nullptr, 72, node);
   checker.setCostmap(&grid);
-  checker.setFootprint(nav2_costmap_2d::Footprint{}, true, 0.0);
+  geometry_msgs::msg::Point front_left, front_right, rear_right, rear_left;
+  front_left.x = 0.012; front_left.y = 0.004;
+  front_right.x = 0.012; front_right.y = -0.004;
+  rear_right.x = -0.004; rear_right.y = -0.004;
+  rear_left.x = -0.004; rear_left.y = 0.004;
+  checker.setFootprint(
+    nav2_costmap_2d::Footprint{front_left, front_right, rear_right, rear_left}, false, 0.0);
   using Hybrid = nav2_smac_planner::NodeHybrid;
-  const Hybrid::Coordinates clear(21.05f, 24.05f, 0.0f);
-  const Hybrid::Coordinates blocked(21.75f, 24.05f, 0.0f);
+  const Hybrid::Coordinates clear(21.05f, 24.5f, 0.0f);
+  const Hybrid::Coordinates blocked(21.75f, 24.5f, 0.0f);
   ASSERT_EQ(static_cast<unsigned int>(clear.x), static_cast<unsigned int>(blocked.x));
   ASSERT_FALSE(checker.inCollision(clear.x, clear.y, clear.theta, false));
   ASSERT_TRUE(checker.inCollision(blocked.x, blocked.y, blocked.theta, false));
