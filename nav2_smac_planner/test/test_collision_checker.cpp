@@ -424,6 +424,13 @@ TEST(collision_footprint, skip_threshold_covers_cell_quantisation)
   ASSERT_LT(0.38, circumscribed + std::sqrt(2.0) * 0.05);
   ASSERT_GT(0.38, circumscribed);
   EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros), 0.0f);
+  // At 3 cm cells it reaches sqrt(2) cells past the circumscribed radius but not
+  // sqrt(2) + 0.5: a threshold taken that far out is one that cells beyond the inflation
+  // (cost 0) would pass.
+  costmap_ros->getLayeredCostmap()->resizeMap(100, 100, 0.03, 0.0, 0.0);
+  ASSERT_GT(0.38, circumscribed + std::sqrt(2.0) * 0.03);
+  ASSERT_LT(0.38, circumscribed + (std::sqrt(2.0) + 0.5) * 0.03);
+  EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros), 0.0f);
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
@@ -655,19 +662,6 @@ TEST(collision_footprint, skip_margin_covers_the_cells_the_outline_walk_passes_t
     costmap_ros->getRobotFootprint(), false,
     nav2_smac_planner::findCircumscribedCost(costmap_ros));
   EXPECT_TRUE(collision_checker.inCollision(50.0f, 50.0f, 0.0f, false));
-  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
-}
-
-TEST(collision_footprint, no_skip_threshold_when_the_inflation_stops_inside_the_margin)
-{
-  // 0.37 m reaches sqrt(2) cells past the circumscribed radius but not sqrt(2) + 0.5: a cost
-  // threshold taken that far out would be one that cells beyond the inflation (cost 0) pass
-  auto costmap_ros = inflatedCostmap(
-    "short_map", "[[0.276,0.135],[0.276,-0.135],[-0.050,-0.135],[-0.050,0.135]]", 0.02, 0.37);
-  const double circumscribed = costmap_ros->getLayeredCostmap()->getCircumscribedRadius();
-  ASSERT_GT(0.37, circumscribed + std::sqrt(2.0) * 0.02);
-  ASSERT_LT(0.37, circumscribed + (std::sqrt(2.0) + 0.5) * 0.02);
-  EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros), 0.0);
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
