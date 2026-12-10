@@ -713,7 +713,8 @@ TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
   collision_checker.setCostmap(&coarse);
   ASSERT_LT(static_cast<float>(coarse.getCost(12, 10)), fine_threshold);
   collision_checker.setFootprint(costmap_ros->getRobotFootprint(), false, fine_threshold);
-  ASSERT_FALSE(collision_checker.inCollision(12.98f, 10.98f, 1.0f, false));   // the 2 cm margin misses it
+  // (the 2 cm margin misses it)
+  ASSERT_FALSE(collision_checker.inCollision(12.98f, 10.98f, 1.0f, false));
   collision_checker.setFootprint(
     costmap_ros->getRobotFootprint(), false,
     nav2_smac_planner::findCircumscribedCost(costmap_ros, coarse.getResolution()));
