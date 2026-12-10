@@ -486,4 +486,7 @@ TEST(collision_footprint, heading_bins_wrap_and_an_empty_footprint_is_not_indexe
   empty.setFootprint(nav2_costmap_2d::Footprint{}, false, 0.0);
   EXPECT_FALSE(empty.inCollision(50.5f, 50.5f, 0.0f, false));
   EXPECT_TRUE(empty.inCollision(50.5f, 41.5f, 0.0f, false));
+  costmap_ros->getCostmap()->setCost(60, 60, nav2_costmap_2d::NO_INFORMATION);
+  EXPECT_TRUE(empty.inCollision(60.5f, 60.5f, 0.0f, false));
+  EXPECT_FALSE(empty.inCollision(60.5f, 60.5f, 0.0f, true));
 }
