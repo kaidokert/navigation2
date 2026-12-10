@@ -107,6 +107,10 @@ inline double findCircumscribedCost(
     // for, so the footprint can reach an occupied searched cell from sqrt(2) searched cells
     // farther than the circumscribed radius. Beyond that no point of the footprint polygon
     // lies in an occupied cell.
+    // The footprint test itself walks cell-to-cell lines between the vertices' cells, which
+    // can pass through a cell the polygon does not reach (up to half a cell outside a short
+    // edge near the circumscribed circle). Such a cell is not covered by this margin: a pose
+    // skipped here is free of it, where the walked test would have called it a collision.
     const double margin = std::sqrt(2.0) * searched;
     if (inflation_radius < circum_radius + margin) {
       RCLCPP_ERROR_THROTTLE(
