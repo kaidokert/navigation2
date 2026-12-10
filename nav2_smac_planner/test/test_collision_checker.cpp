@@ -16,7 +16,9 @@
 #include <string>
 #include <vector>
 #include <memory>
+#include <chrono>
 #include <cmath>
+#include <thread>
 
 #include "gtest/gtest.h"
 #include "nav2_costmap_2d/inflation_layer.hpp"
@@ -33,6 +35,16 @@ public:
   ~RclCppFixture() {rclcpp::shutdown();}
 };
 RclCppFixture g_rclcppfixture;
+
+// Costmap2DROS runs its callbacks on a thread of its own, and nav2_util::NodeThread stops that
+// thread with cancel() then join(). A cancel() that lands before the thread has entered spin()
+// is lost and the join never returns. These tests configure a costmap and are done with it
+// within a few milliseconds, so give the thread time to be spinning before cleaning up.
+static void cleanUp(std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros)
+{
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
 
 TEST(collision_footprint, test_basic)
 {
@@ -431,7 +443,7 @@ TEST(collision_footprint, skip_threshold_covers_cell_quantisation)
   ASSERT_GT(0.38, circumscribed + std::sqrt(2.0) * 0.03);
   ASSERT_LT(0.38, circumscribed + (std::sqrt(2.0) + 0.5) * 0.03);
   EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros), 0.0f);
-  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+  cleanUp(costmap_ros);
 }
 
 TEST(collision_footprint, footprint_placement_uses_both_axes_and_the_map_origin)
@@ -628,7 +640,7 @@ TEST(collision_footprint, skip_margin_is_needed_in_full_at_a_cell_corner)
   nav2_smac_planner::GridCollisionChecker collision_checker(costmap_ros, 72, node);
   collision_checker.setFootprint(costmap_ros->getRobotFootprint(), false, threshold);
   EXPECT_TRUE(collision_checker.inCollision(40.99f, 40.99f, 1.0f, false));
-  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+  cleanUp(costmap_ros);
 }
 
 TEST(collision_footprint, skip_margin_covers_the_cells_the_outline_walk_passes_through)
@@ -662,7 +674,7 @@ TEST(collision_footprint, skip_margin_covers_the_cells_the_outline_walk_passes_t
     costmap_ros->getRobotFootprint(), false,
     nav2_smac_planner::findCircumscribedCost(costmap_ros));
   EXPECT_TRUE(collision_checker.inCollision(50.0f, 50.0f, 0.0f, false));
-  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+  cleanUp(costmap_ros);
 }
 
 TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
@@ -732,5 +744,5 @@ TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
     nav2_smac_planner::findCircumscribedCost(costmap_ros, 0.02),
     static_cast<float>(inflation->computeCost(
       (circumscribed + (std::sqrt(2.0) + 0.5) * 0.02) / 0.005)));
-  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+  cleanUp(costmap_ros);
 }
