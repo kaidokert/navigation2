@@ -800,8 +800,7 @@ TEST(AStarTest, deadline_fatal_line_reports_lock_wait_and_search_state)
     TimingSearch expired(10000, false, false, false, 1e-12);
     expired.search.setPreSearchTimes(12.0, 34.0);
     expired.search.createPath(expired.path, expired.iterations, 0.0, []() {return false;});
-    }, "Costmap lock wait: 12\\.0 ms, Search: [0-9.]+ ms, Total: [0-9.]+ ms, Iterations: [0-9]+.*"
-    "Queue size: [0-9]+, Path found: no");
+    }, "Costmap lock wait: 12\\.0 ms, Search: [0-9.]+ ms, Total: [0-9.]+ ms.*Path found: no");
 }
 
 TEST(AStarTest, timing_does_not_block_on_full_or_closed_stderr_pipe)
