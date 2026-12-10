@@ -395,5 +395,16 @@ TEST(NodeLatticeTest, test_node_lattice_custom_footprint)
     EXPECT_EQ(node.isNodeValid(true, checker.get(), motion_primitives[i], true), true);
   }
 
+  // A validity result belongs to the continuous pose it was checked at. The left edge is
+  // 0.22 m (4.4 cells) from the pose: from y 20.2 it is in row 24, from 20.7 in row 25, where
+  // a lethal cell sits. Both poses are in the same cell.
+  costmapi->setCost(22, 25, 254);
+  node.pose.y = 20.2f;
+  EXPECT_TRUE(node.isNodeValid(false, checker.get()));
+  node.pose.y = 20.7f;
+  EXPECT_FALSE(node.isNodeValid(false, checker.get()));
+  node.pose.y = 20.2f;
+  EXPECT_TRUE(node.isNodeValid(false, checker.get()));
+
   delete costmap;
 }

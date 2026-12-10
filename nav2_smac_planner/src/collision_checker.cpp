@@ -57,14 +57,14 @@ void GridCollisionChecker::setFootprint(
   const double & possible_collision_cost)
 {
   possible_collision_cost_ = static_cast<float>(possible_collision_cost);
-  if (possible_collision_cost_ <= 0.0f) {
+  if (possible_collision_cost_ <= 0.0f && !radius && clock_) {
     RCLCPP_ERROR_THROTTLE(
-      logger_, *clock_, 1000,
+      logger_, *clock_, 30000,
       "Inflation layer either not found or inflation is not set sufficiently for "
-      "optimized non-circular collision checking capabilities. It is HIGHLY recommended to set"
-      " the inflation radius to be at MINIMUM half of the robot's largest cross-section. See "
-      "github.com/ros-planning/navigation2/tree/main/nav2_smac_planner#potential-fields"
-      " for full instructions. This will substantially impact run-time performance.");
+      "optimized non-circular collision checking capabilities. Set the inflation radius to at "
+      "least the footprint's circumscribed radius plus sqrt(2) cells of the grid the planner "
+      "searches. Until then every searched pose gets the full footprint test, which "
+      "substantially impacts run-time performance.");
   }
 
   footprint_is_radius_ = radius;
@@ -80,6 +80,11 @@ void GridCollisionChecker::setFootprint(
   }
 
   oriented_footprints_.clear();
+  if (footprint.empty()) {
+    // Nothing to orient: inCollision() then goes by the pose's own cell alone
+    unoriented_footprint_ = footprint;
+    return;
+  }
   oriented_footprints_.reserve(angles_.size());
   double sin_th, cos_th;
   geometry_msgs::msg::Point new_pt;
@@ -116,6 +121,10 @@ bool GridCollisionChecker::inCollision(
   if (outsideRange(costmap_->getSizeInCellsX(), x) ||
     outsideRange(costmap_->getSizeInCellsY(), y))
   {
+    return true;
+  }
+  // A heading that is not a number has no footprint to test
+  if (!footprint_is_radius_ && !std::isfinite(angle_bin)) {
     return true;
   }
 
@@ -156,10 +165,13 @@ bool GridCollisionChecker::inCollision(
       // No footprint was set: there is nothing to place. The pose's own cell was checked above.
       return false;
     }
-    int bin = static_cast<int>(std::lround(angle_bin)) % num_bins;
-    if (bin < 0) {
-      bin += num_bins;
+    // Wrap before rounding, in floating point: any finite heading lands in [0, num_bins), and
+    // the two names of one heading (-0.5 and num_bins - 0.5) round to the same bin.
+    double wrapped = std::fmod(static_cast<double>(angle_bin), static_cast<double>(num_bins));
+    if (wrapped < 0.0) {
+      wrapped += static_cast<double>(num_bins);
     }
+    const int bin = static_cast<int>(std::floor(wrapped + 0.5)) % num_bins;
     const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[bin];
     nav2_costmap_2d::Footprint current_footprint;
     current_footprint.reserve(oriented_footprint.size());
@@ -209,8 +221,9 @@ float GridCollisionChecker::getCost()
 
 bool GridCollisionChecker::outsideRange(const unsigned int & max, const float & value)
 {
-  return !std::isfinite(value) || value < 0.0f ||
-         value >= static_cast<float>(max) - 0.5f;
+  // Continuous cell coordinates: cell i covers [i, i + 1), so the map covers [0, max), as in
+  // Costmap2D::worldToMapContinuous()
+  return !std::isfinite(value) || value < 0.0f || value >= static_cast<float>(max);
 }
 
 }  // namespace nav2_smac_planner

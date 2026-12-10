@@ -272,7 +272,9 @@ void SmacPlannerHybrid::configure(
   _collision_checker.setFootprint(
     _costmap_ros->getRobotFootprint(),
     _costmap_ros->getUseRadius(),
-    findCircumscribedCost(_costmap_ros));
+    findCircumscribedCost(
+      _costmap_ros,
+      _costmap->getResolution() * (_downsample_costmap ? _downsampling_factor : 1)));
 
   // Initialize A* template
   _a_star = std::make_unique<AStarAlgorithm<NodeHybrid>>(_motion_model, _search_info);
@@ -487,7 +489,7 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   _collision_checker.setFootprint(
     _costmap_ros->getRobotFootprint(),
     _costmap_ros->getUseRadius(),
-    findCircumscribedCost(_costmap_ros));
+    findCircumscribedCost(_costmap_ros, costmap->getResolution()));
   _a_star->setCollisionChecker(&_collision_checker);
 
   // Set starting point, in A* bin search coordinates
@@ -1074,7 +1076,9 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
       _collision_checker.setFootprint(
         _costmap_ros->getRobotFootprint(),
         _costmap_ros->getUseRadius(),
-        findCircumscribedCost(_costmap_ros));
+        findCircumscribedCost(
+          _costmap_ros,
+          _costmap->getResolution() * (_downsample_costmap ? _downsampling_factor : 1)));
     }
 
     // Re-Initialize smoother

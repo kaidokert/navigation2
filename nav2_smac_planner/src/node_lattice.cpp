@@ -221,14 +221,20 @@ bool NodeLattice::isNodeValid(
   MotionPrimitive * motion_primitive,
   bool is_backwards)
 {
-  // Already found, we can return the result
-  if (!std::isnan(_cell_cost)) {
+  // Already found, we can return the result. The collision check is made at the continuous
+  // pose, so a result belongs to the pose it was made at, not to the graph index: analytic
+  // expansion moves a node's pose inside its cell.
+  if (!std::isnan(_cell_cost) && pose.x == _collision_checked_pose.x &&
+    pose.y == _collision_checked_pose.y && pose.theta == _collision_checked_pose.theta)
+  {
     return _is_node_valid;
   }
+  _collision_checked_pose = pose;
 
   // Check primitive end pose
-  // Convert grid quantization of primitives to radians, then collision checker quantization
-  static const double bin_size = 2.0 * M_PI / collision_checker->getPrecomputedAngles().size();
+  // Convert grid quantization of primitives to radians, then collision checker quantization.
+  // Read from the checker in use: another planner instance may have another bin count.
+  const double bin_size = 2.0 * M_PI / collision_checker->getPrecomputedAngles().size();
   const double angle = std::fmod(motion_table.getAngleFromBin(this->pose.theta),
       2.0 * M_PI) / bin_size;
   if (collision_checker->inCollision(
