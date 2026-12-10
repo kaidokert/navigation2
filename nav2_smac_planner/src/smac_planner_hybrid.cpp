@@ -20,6 +20,7 @@
 #include <limits>
 #include <cmath>
 #include <cstdlib>
+#include <chrono>
 
 #include "Eigen/Core"
 #include "nav2_smac_planner/distance_heuristic_cache.hpp"
@@ -465,6 +466,8 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   steady_clock::time_point a = steady_clock::now();
 
   std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(*(_costmap->getMutex()));
+  // Reported by the hard-ceiling fatal lines only: the ceiling's clock includes this wait.
+  const double lock_wait_ms = duration<double, std::milli>(steady_clock::now() - a).count();
 
   if (std::abs(_costmap->getResolution() - _configured_resolution) > 1e-5) {
     trace_failure_reason = "costmap_resolution_changed";
@@ -583,6 +586,9 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   }
   // Note: All exceptions thrown are handled by the planner server and returned to the action
   bool path_found = false;
+  const steady_clock::time_point search_start = steady_clock::now();
+  _a_star->setPreSearchTimes(
+    lock_wait_ms, duration<double, std::milli>(search_start - a).count());
   try {
     path_found = _a_star->createPath(
       path, num_iterations,
@@ -596,6 +602,8 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
     trace_failure_reason = "cancelled";
     throw;
   }
+  const double search_ms =
+    duration<double, std::milli>(steady_clock::now() - search_start).count();
   if (!path_found) {
     if (_debug_visualizations) {
       geometry_msgs::msg::PoseArray msg;
@@ -683,8 +691,14 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
     RCLCPP_FATAL(
       _logger,
       "CRITICAL TIMING FAILURE: SmacPlannerHybrid search exceeded hard planning ceiling of "
-      "%.1f ms (took %.1f ms)! Hard terminating planner to prevent inoperable navigation.",
-      _max_planning_time * 1000.0, time_span.count() * 1000.0);
+      "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Search: %.1f ms, "
+      "Total: %.1f ms, Iterations: %i, Best heuristic dist: %.3f, Queue size: %zu, "
+      "Path found: yes (%zu poses). "
+      "Hard terminating planner to prevent inoperable navigation.",
+      _max_planning_time * 1000.0, time_span.count() * 1000.0,
+      lock_wait_ms, search_ms, time_span.count() * 1000.0, num_iterations,
+      static_cast<double>(_a_star->getBestHeuristicDistance()), _a_star->getQueueSize(),
+      plan.poses.size());
     std::abort();
   }
   double time_remaining = _max_planning_time - static_cast<double>(time_span.count());
@@ -705,8 +719,12 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
     RCLCPP_FATAL(
       _logger,
       "CRITICAL TIMING FAILURE: SmacPlannerHybrid total planning exceeded hard ceiling of "
-      "%.1f ms (took %.1f ms)! Hard terminating planner to prevent inoperable navigation.",
-      _max_planning_time * 1000.0, total_time_span.count() * 1000.0);
+      "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Search: %.1f ms, "
+      "Smoothing: %.1f ms, Total: %.1f ms, Iterations: %i, Path found: yes (%zu poses). "
+      "Hard terminating planner to prevent inoperable navigation.",
+      _max_planning_time * 1000.0, total_time_span.count() * 1000.0,
+      lock_wait_ms, search_ms, duration<double, std::milli>(end_planning - b).count(),
+      total_time_span.count() * 1000.0, num_iterations, plan.poses.size());
     std::abort();
   }
 

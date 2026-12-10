@@ -612,13 +612,16 @@ bool AStarAlgorithm<NodeT>::createPath(
       if (_max_planning_time > 0.0 &&
         static_cast<double>(planning_duration.count()) >= _max_planning_time)
       {
+        const double search_ms = planning_duration.count() * 1000.0;
         RCLCPP_FATAL(
           rclcpp::get_logger("SmacPlannerHybrid"),
           "CRITICAL TIMING FAILURE: SmacPlannerHybrid exceeded hard planning time ceiling of "
-          "%.1f ms (took %.1f ms)! Iterations: %i, Best heuristic dist: %.3f, "
-          "Queue size: %zu. Hard terminating planner.",
-          _max_planning_time * 1000.0, planning_duration.count() * 1000.0,
-          iterations, _best_heuristic_node.first, _queue.size());
+          "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Search: %.1f ms, "
+          "Total: %.1f ms, Iterations: %i, Best heuristic dist: %.3f, "
+          "Queue size: %zu, Path found: no (search still running). Hard terminating planner.",
+          _max_planning_time * 1000.0, search_ms,
+          _lock_wait_ms, search_ms, _pre_search_ms + search_ms,
+          iterations, static_cast<double>(_best_heuristic_node.first), _queue.size());
         timing.emit("deadline", _queue.size());
         std::abort();
       }
