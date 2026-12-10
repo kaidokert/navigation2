@@ -658,6 +658,19 @@ TEST(collision_footprint, skip_margin_covers_the_cells_the_outline_walk_passes_t
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
+TEST(collision_footprint, no_skip_threshold_when_the_inflation_stops_inside_the_margin)
+{
+  // 0.37 m reaches sqrt(2) cells past the circumscribed radius but not sqrt(2) + 0.5: a cost
+  // threshold taken that far out would be one that cells beyond the inflation (cost 0) pass
+  auto costmap_ros = inflatedCostmap(
+    "short_map", "[[0.276,0.135],[0.276,-0.135],[-0.050,-0.135],[-0.050,0.135]]", 0.02, 0.37);
+  const double circumscribed = costmap_ros->getLayeredCostmap()->getCircumscribedRadius();
+  ASSERT_GT(0.37, circumscribed + std::sqrt(2.0) * 0.02);
+  ASSERT_LT(0.37, circumscribed + (std::sqrt(2.0) + 0.5) * 0.02);
+  EXPECT_EQ(nav2_smac_planner::findCircumscribedCost(costmap_ros), 0.0);
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
 TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
 {
   auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("testDownsampled");
@@ -706,7 +719,18 @@ TEST(collision_footprint, skip_margin_follows_the_downsampled_search_grid)
     nav2_smac_planner::findCircumscribedCost(costmap_ros, coarse.getResolution()));
   EXPECT_TRUE(collision_checker.inCollision(12.98f, 10.98f, 1.0f, false));
 
-  // With an inflation radius that reaches the coarse margin the threshold is the cost that far out
+  // A coarse grid of 6 cm cells over the 2 m map has 34 columns and rows, the last reaching
+  // 4 cm past the map: a pose there is off the map
+  nav2_costmap_2d::Costmap2D ragged(34, 34, 0.06, 0.0, 0.0, 0);
+  collision_checker.setCostmap(&ragged);
+  collision_checker.setFootprint(nav2_costmap_2d::Footprint{}, true /*radius*/, 0.0);
+  EXPECT_FALSE(collision_checker.inCollision(33.2f, 5.0f, 0.0f, false));
+  EXPECT_TRUE(collision_checker.inCollision(33.5f, 5.0f, 0.0f, false));
+  EXPECT_FALSE(collision_checker.inCollision(5.0f, 33.2f, 0.0f, false));
+  EXPECT_TRUE(collision_checker.inCollision(5.0f, 33.5f, 0.0f, false));
+
+  // With an inflation radius that reaches the coarse margin the threshold is the cost that
+  // far out
   costmap_ros->getLayeredCostmap()->resizeMap(100, 100, 0.005, 0.0, 0.0);
   ASSERT_GT(0.38, circumscribed + (std::sqrt(2.0) + 0.5) * 0.02);
   EXPECT_FLOAT_EQ(

@@ -222,14 +222,19 @@ bool NodeLattice::isNodeValid(
   bool is_backwards)
 {
   // Already found, we can return the result. The collision check is made at the continuous
-  // pose, so a result belongs to the pose it was made at, not to the graph index: analytic
-  // expansion moves a node's pose inside its cell.
+  // pose and along the primitive that leads to it, so a result belongs to that pose and that
+  // primitive, not to the graph index: analytic expansion moves a node's pose inside its
+  // cell, and a node can be reached by another primitive before it is visited.
   if (!std::isnan(_cell_cost) && pose.x == _collision_checked_pose.x &&
-    pose.y == _collision_checked_pose.y && pose.theta == _collision_checked_pose.theta)
+    pose.y == _collision_checked_pose.y && pose.theta == _collision_checked_pose.theta &&
+    motion_primitive == _collision_checked_primitive &&
+    is_backwards == _collision_checked_backwards)
   {
     return _is_node_valid;
   }
   _collision_checked_pose = pose;
+  _collision_checked_primitive = motion_primitive;
+  _collision_checked_backwards = is_backwards;
 
   // Check primitive end pose
   // Convert grid quantization of primitives to radians, then collision checker quantization.

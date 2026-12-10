@@ -99,6 +99,12 @@ public:
   float getCost();
 
   /**
+   * @brief Get the cost below which a pose's footprint test is skipped
+   * @return the threshold given to setFootprint(); 0 or less means no pose is skipped
+   */
+  float getPossibleCollisionCost() const {return possible_collision_cost_;}
+
+  /**
    * @brief Get the angles of the precomputed footprint orientations
    * @return the ordered vector of angles corresponding to footprints
    */

@@ -33,6 +33,8 @@
 #include "std_msgs/msg/string.hpp"
 #include "nav2_costmap_2d/costmap_2d.hpp"
 #include "nav2_costmap_2d/costmap_subscriber.hpp"
+#include "nav2_costmap_2d/inflation_layer.hpp"
+#include "nav2_smac_planner/utils.hpp"
 #include "nav2_util/lifecycle_node.hpp"
 #include "geometry_msgs/msg/pose_stamped.hpp"
 #include "tf2/utils.h"
@@ -51,6 +53,90 @@ public:
   ~RclCppFixture() {rclcpp::shutdown();}
 };
 RclCppFixture g_rclcppfixture;
+
+// The planner with its collision checker's footprint-test skip threshold in view
+class ThresholdPlanner : public nav2_smac_planner::SmacPlannerHybrid
+{
+public:
+  float threshold() const {return _collision_checker.getPossibleCollisionCost();}
+  void dropThreshold()
+  {
+    _collision_checker.setFootprint(_costmap_ros->getRobotFootprint(), false, 0.0);
+  }
+};
+
+TEST(SmacTest, footprint_skip_threshold_follows_the_searched_grid)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("SmacThresholdTest");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "threshold_costmap", "", "threshold_costmap", true);
+  costmap_ros->set_parameter(
+    rclcpp::Parameter("plugins", std::vector<std::string>{"inflation_layer"}));
+  costmap_ros->declare_parameter(
+    "inflation_layer.plugin", std::string("nav2_costmap_2d::InflationLayer"));
+  costmap_ros->declare_parameter("inflation_layer.inflation_radius", 0.38);
+  costmap_ros->declare_parameter("inflation_layer.cost_scaling_factor", 6.0);
+  costmap_ros->set_parameter(
+    rclcpp::Parameter(
+      "footprint",
+      std::string("[[0.276,0.135],[0.276,-0.135],[-0.050,-0.135],[-0.050,0.135]]")));
+  costmap_ros->set_parameter(rclcpp::Parameter("footprint_padding", 0.02));
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    nav2_util::CallbackReturn::SUCCESS);
+  costmap_ros->pause();
+  costmap_ros->getLayeredCostmap()->resizeMap(200, 200, 0.01, 0.0, 0.0);
+
+  node->declare_parameter("test.downsample_costmap", true);
+  node->declare_parameter("test.downsampling_factor", 2);
+  node->declare_parameter("test.minimum_turning_radius", 0.5);
+  node->declare_parameter("test.lookup_table_size", 1.0);
+  node->declare_parameter("test.smooth_path", false);
+
+  // 1 cm cells searched as 2 cm cells: the margin is in 2 cm cells
+  const float fine = nav2_smac_planner::findCircumscribedCost(costmap_ros);
+  const float coarse = nav2_smac_planner::findCircumscribedCost(costmap_ros, 0.02);
+  ASSERT_GT(coarse, 0.0f);
+  ASSERT_LT(coarse, fine);
+
+  auto planner = std::make_unique<ThresholdPlanner>();
+  planner->configure(node, "test", nullptr, costmap_ros);
+  planner->activate();
+  EXPECT_FLOAT_EQ(planner->threshold(), coarse);   // set at configure
+
+  geometry_msgs::msg::PoseStamped start, goal;
+  start.header.frame_id = "map";
+  start.pose.position.x = 0.5;
+  start.pose.position.y = 1.0;
+  start.pose.orientation.w = 1.0;
+  goal = start;
+  goal.pose.position.x = 1.5;
+  auto no_cancel = []() {return false;};
+  planner->dropThreshold();
+  try {
+    planner->createPlan(start, goal, no_cancel);
+  } catch (const std::exception &) {
+  }
+  EXPECT_FLOAT_EQ(planner->threshold(), coarse);   // set again for every plan
+
+  planner->dropThreshold();
+  ASSERT_TRUE(
+    node->set_parameters_atomically(
+      {rclcpp::Parameter("test.angle_quantization_bins", 64)}).successful);
+  EXPECT_FLOAT_EQ(planner->threshold(), coarse);   // and when the checker is rebuilt
+
+  planner->dropThreshold();
+  ASSERT_TRUE(
+    node->set_parameters_atomically(
+      {rclcpp::Parameter("test.downsample_costmap", false),
+        rclcpp::Parameter("test.angle_quantization_bins", 72)}).successful);
+  EXPECT_FLOAT_EQ(planner->threshold(), fine);
+
+  planner->deactivate();
+  planner->cleanup();
+  planner.reset();
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
 
 // SMAC smoke tests for plugin-level issues rather than algorithms
 // (covered by more extensively testing in other files)

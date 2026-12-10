@@ -406,5 +406,36 @@ TEST(NodeLatticeTest, test_node_lattice_custom_footprint)
   node.pose.y = 20.2f;
   EXPECT_TRUE(node.isNodeValid(false, checker.get()));
 
+  // A result also belongs to the primitive it was checked along. Find a primitive whose
+  // first pose is far enough from its end that a lethal cell there leaves the end pose free.
+  costmapi->setCost(22, 25, 0);
+  const float grid_resolution =
+    nav2_smac_planner::NodeLattice::motion_table.lattice_metadata.grid_resolution;
+  bool tried = false;
+  for (unsigned int i = 0; i < motion_primitives.size() && !tried; i++) {
+    const auto & poses = motion_primitives[i]->poses;
+    const int cell_x = static_cast<int>(
+      std::floor(20.0f - (poses.back()._x - poses.front()._x) / grid_resolution));
+    const int cell_y = static_cast<int>(
+      std::floor(20.0f - (poses.back()._y - poses.front()._y) / grid_resolution));
+    if (cell_x < 0 || cell_y < 0 || cell_x >= 40 || cell_y >= 40) {
+      continue;
+    }
+    costmapi->setCost(cell_x, cell_y, 254);
+    nav2_smac_planner::NodeLattice reached(49);
+    reached.pose.x = 20;
+    reached.pose.y = 20;
+    reached.pose.theta = motion_primitives[i]->end_angle;
+    if (reached.isNodeValid(false, checker.get())) {
+      tried = true;
+      // free as a pose on its own, in collision along the primitive, and free again
+      EXPECT_FALSE(reached.isNodeValid(false, checker.get(), motion_primitives[i], false));
+      EXPECT_TRUE(reached.isNodeValid(false, checker.get()));
+      EXPECT_FALSE(reached.isNodeValid(false, checker.get(), motion_primitives[i], false));
+    }
+    costmapi->setCost(cell_x, cell_y, 0);
+  }
+  EXPECT_TRUE(tried);
+
   delete costmap;
 }

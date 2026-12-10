@@ -123,6 +123,22 @@ bool GridCollisionChecker::inCollision(
   {
     return true;
   }
+  // A downsampled copy of the map ends on a whole coarse cell, which can reach past the last
+  // row or column of the map itself: a pose there is off the map.
+  if (costmap_ros_) {
+    const nav2_costmap_2d::Costmap2D * map = costmap_ros_->getCostmap();
+    if (map != costmap_ && map != nullptr) {
+      const double cell = costmap_->getResolution();
+      const double wx = costmap_->getOriginX() + static_cast<double>(x) * cell;
+      const double wy = costmap_->getOriginY() + static_cast<double>(y) * cell;
+      if (wx < map->getOriginX() || wy < map->getOriginY() ||
+        wx >= map->getOriginX() + map->getSizeInCellsX() * map->getResolution() ||
+        wy >= map->getOriginY() + map->getSizeInCellsY() * map->getResolution())
+      {
+        return true;
+      }
+    }
+  }
   // A heading that is not a number has no footprint to test
   if (!footprint_is_radius_ && !std::isfinite(angle_bin)) {
     return true;
