@@ -652,7 +652,7 @@ private:
 };
 
 // Plans an easy path on a 200 ms ceiling while another thread holds the costmap lock for
-// 600 ms. Three times the ceiling, so this thread may lose up to 400 ms between the helper
+// 1500 ms. Far past the ceiling, so this thread may lose up to 1300 ms between the helper
 // taking the lock and the planner's clock start and the reported wait still reaches the
 // ceiling. With a cancel check that returns at once the search is quick and finds a path, so
 // the post-search fatal line fires. The search's own clock starts after the lock wait and it
@@ -691,7 +691,7 @@ void planWhileCostmapLockIsHeld(std::function<bool()> cancel_checker)
       std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(
         *(costmap_ros->getCostmap()->getMutex()));
       held.set_value();
-      std::this_thread::sleep_for(std::chrono::milliseconds(600));
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
     });
   held.get_future().wait();
   try {
