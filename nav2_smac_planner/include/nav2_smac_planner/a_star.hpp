@@ -23,6 +23,8 @@
 #include <queue>
 #include <utility>
 #include <tuple>
+#include <limits>
+#include <cstddef>
 #include "Eigen/Core"
 
 #include "nav2_costmap_2d/costmap_2d.hpp"
@@ -129,6 +131,34 @@ public:
   uint64_t getAnalyticExpansionTraceOpportunities() const;
   uint64_t getAnalyticExpansionTraceScheduleSkips() const;
   uint64_t getAnalyticExpansionTraceAttempts() const;
+
+  /**
+   * @brief Report what the caller spent before createPath, for the hard planning
+   * ceiling's fatal log line only. The search and the ceiling do not use it.
+   * @param lock_wait_ms Time the caller waited for the costmap lock, in ms
+   * @param pre_search_ms Time from the caller's planning start to createPath, in ms
+   * (the lock wait included)
+   * @note Valid for the next createPath call only: createPath forgets both values when it
+   * returns or throws, and prints "n/a" for a search whose caller reported nothing.
+   */
+  void setPreSearchTimes(const double lock_wait_ms, const double pre_search_ms)
+  {
+    _lock_wait_ms = lock_wait_ms;
+    _pre_search_ms = pre_search_ms;
+  }
+
+  /**
+   * @brief Get the best heuristic distance to the goal seen by the last search
+   * @return Best heuristic distance; numeric max before the first search and when the
+   * search scored no node (e.g. an analytic expansion reached the goal from the start)
+   */
+  float getBestHeuristicDistance() const {return _best_heuristic_node.first;}
+
+  /**
+   * @brief Get the open-set size the last search ended with
+   * @return Number of queued nodes
+   */
+  size_t getQueueSize() const {return _queue.size();}
 
   /**
    * @brief Set the goal for planning, as a node index
@@ -282,7 +312,8 @@ protected:
   NodeQueue _queue;
 
   MotionModel _motion_model;
-  NodeHeuristicPair _best_heuristic_node;
+  // Numeric max until a search scores a node (getBestHeuristicDistance).
+  NodeHeuristicPair _best_heuristic_node{std::numeric_limits<float>::max(), 0};
 
   GridCollisionChecker * _collision_checker;
   nav2_costmap_2d::Costmap2D * _costmap;
@@ -290,6 +321,10 @@ protected:
   unsigned int _last_heuristic_size_x{0u};
   unsigned int _last_heuristic_size_y{0u};
   std::unique_ptr<AnalyticExpansion<NodeT>> _expander;
+  // Fatal-log context only; NaN unless a caller reported it (setPreSearchTimes) for the
+  // createPath call in progress. createPath clears both when it returns or throws.
+  double _lock_wait_ms{std::numeric_limits<double>::quiet_NaN()};
+  double _pre_search_ms{std::numeric_limits<double>::quiet_NaN()};
 };
 
 }  // namespace nav2_smac_planner

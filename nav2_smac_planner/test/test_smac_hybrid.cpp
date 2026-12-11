@@ -13,6 +13,7 @@
 // limitations under the License. Reserved.
 
 #include <cmath>
+#include <cstdio>
 #include <cstdint>
 #include <fstream>
 #include <memory>
@@ -22,6 +23,11 @@
 #include <chrono>
 #include <filesystem>
 #include <thread>
+#include <functional>
+#include <future>
+#include <mutex>
+#include <ostream>
+#include <regex>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -613,6 +619,155 @@ TEST(SmacTest, test_smac_costmap_mutation_throws)
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
   costmap_ros.reset();
   nodeSE2.reset();
+}
+
+// A death test's stderr against an ECMAScript regex, with a check of its captures
+class StderrMatches : public testing::MatcherInterface<const std::string &>
+{
+public:
+  using Check = std::function<bool(const std::smatch &)>;
+  StderrMatches(const std::string & pattern, Check check)
+  : pattern_(pattern), check_(check) {}
+
+  bool MatchAndExplain(
+    const std::string & text, testing::MatchResultListener * listener) const override
+  {
+    std::smatch match;
+    if (!std::regex_search(text, match, std::regex(pattern_))) {
+      *listener << "which has no match for: " << pattern_;
+      return false;
+    }
+    if (!check_(match)) {
+      *listener << "whose captured values fail the check: " << match[0].str();
+      return false;
+    }
+    return true;
+  }
+
+  void DescribeTo(std::ostream * os) const override {*os << "matches " << pattern_;}
+
+private:
+  std::string pattern_;
+  Check check_;
+};
+
+// Plans an easy path on a 200 ms ceiling while another thread holds the costmap lock for
+// 1500 ms. Far past the ceiling, so this thread may lose up to 1300 ms between the helper
+// taking the lock and the planner's clock start and the reported wait still reaches the
+// ceiling. With a cancel check that returns at once the search is quick and finds a path, so
+// the post-search fatal line fires. The search's own clock starts after the lock wait and it
+// runs the cancel check before its first deadline check, so a cancel check that outlasts the
+// ceiling makes the in-search fatal line fire instead, before any node is expanded.
+void planWhileCostmapLockIsHeld(std::function<bool()> cancel_checker)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("SmacFatalLineTest");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>("global_costmap");
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  costmap_ros->getCostmap()->resizeMap(100, 100, 0.05, 0.0, 0.0);
+
+  node->declare_parameter("test.downsample_costmap", false);
+  node->declare_parameter("test.angle_quantization_bins", 72);
+  node->declare_parameter("test.minimum_turning_radius", 0.5);
+  node->declare_parameter("test.lookup_table_size", 4.0);
+  node->declare_parameter("test.motion_model_for_search", std::string("REEDS_SHEPP"));
+  node->declare_parameter("test.debug_visualizations", true);
+  node->declare_parameter("test.max_planning_time", 0.2);
+
+  auto planner = std::make_unique<nav2_smac_planner::SmacPlannerHybrid>();
+  planner->configure(node, "test", nullptr, costmap_ros);
+  planner->activate();
+
+  geometry_msgs::msg::PoseStamped start, goal;
+  start.header.frame_id = "map";
+  start.pose.position.x = 0.5;
+  start.pose.position.y = 0.5;
+  start.pose.orientation.w = 1.0;
+  goal = start;
+  goal.pose.position.x = 1.0;
+  goal.pose.position.y = 1.0;
+
+  std::promise<void> held;
+  std::thread holder([&]() {
+      std::unique_lock<nav2_costmap_2d::Costmap2D::mutex_t> lock(
+        *(costmap_ros->getCostmap()->getMutex()));
+      held.set_value();
+      std::this_thread::sleep_for(std::chrono::milliseconds(1500));
+    });
+  held.get_future().wait();
+  try {
+    planner->createPlan(start, goal, cancel_checker);   // aborts on the ceiling
+  } catch (const std::exception & ex) {
+    std::fprintf(stderr, "createPlan threw instead of aborting: %s\n", ex.what());
+  }
+  holder.join();
+}
+
+TEST(SmacTest, post_search_fatal_line_reports_lock_wait_and_where_the_time_went)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const std::string ms = "([0-9]+\\.[0-9]) ms";
+  // Captures: 1 took, 2 lock wait, 3 pre-search setup, 4 search, 5 post-search, 6 total
+  const std::string line =
+    "SmacPlannerHybrid search exceeded hard planning ceiling of 200\\.0 ms \\(took " + ms +
+    "\\)! Costmap lock wait: " + ms + ", Pre-search setup: " + ms + ", Search: " + ms +
+    ", Post-search \\(path conversion and debug publishing\\): " + ms + ", Total: " + ms +
+    ", Iterations: [0-9]+, Best heuristic dist: (n/a \\(no node scored\\)|[0-9]+\\.[0-9]{3})"
+    ", Queue size: [0-9]+, Path found: yes \\([0-9]+ poses\\)\\. Hard terminating";
+  ASSERT_DEATH(
+    planWhileCostmapLockIsHeld([]() {return false;}),
+    testing::MakeMatcher(
+      new StderrMatches(
+        line, [](const std::smatch & field) {
+          // The one value this test can pin: the held lock shows up as the reported wait.
+          const double lock_wait = std::stod(field[2].str());
+          // The parts are consecutive intervals, so they add up to the total. A part that
+          // counts another one again (the lock wait inside the setup) breaks the sum by the
+          // lock wait, 200 ms or more. Five values printed to 0.1 ms: each is off by at most
+          // 0.05 ms.
+          const double parts = lock_wait + std::stod(field[3].str()) +
+          std::stod(field[4].str()) + std::stod(field[5].str());
+          const double total = std::stod(field[6].str());
+          const double rounding = 5 * 0.05 + 1e-6;
+          const bool parts_add_up = std::abs(parts - total) <= rounding;
+          return lock_wait >= 200.0 && parts_add_up && field[1].str() == field[6].str();
+        })));
+}
+
+TEST(SmacTest, in_search_fatal_line_reports_the_planners_lock_wait_and_setup)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const std::string ms = "([0-9]+\\.[0-9]) ms";
+  // The line the search prints (a_star.cpp), reached through createPlan: the lock wait and
+  // the setup are the planner's own measurements, "n/a" if it did not hand them to the search.
+  // Captures: 1 took, 2 lock wait, 3 pre-search setup, 4 search, 5 total, 6 iterations
+  const std::string line =
+    "SmacPlannerHybrid exceeded hard planning time ceiling of 200\\.0 ms \\(took " + ms +
+    "\\)! Costmap lock wait: " + ms + ", Pre-search setup: " + ms + ", Search: " + ms +
+    ", Total: " + ms + ", Iterations: ([0-9]+), "
+    "Best heuristic dist: (n/a \\(no node scored\\)|[0-9]+\\.[0-9]{3})"
+    ", Queue size: [0-9]+, Path found: no \\(search still running\\)\\. Hard terminating";
+  ASSERT_DEATH(
+    planWhileCostmapLockIsHeld(
+      []() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        return false;
+      }),
+    testing::MakeMatcher(
+      new StderrMatches(
+        line, [](const std::smatch & field) {
+          const double lock_wait = std::stod(field[2].str());
+          const double search = std::stod(field[4].str());
+          const double parts = lock_wait + std::stod(field[3].str()) + search;
+          const double total = std::stod(field[5].str());
+          // Four values printed to 0.1 ms: each is off by at most 0.05 ms
+          const double rounding = 4 * 0.05 + 1e-6;
+          // The held lock is the reported wait, the 250 ms cancel check is the search time
+          // (no node expanded yet), and the three parts add up to the total.
+          const bool parts_add_up = std::abs(parts - total) <= rounding;
+          const bool search_is_the_cancel_check = search >= 250.0 && field[6].str() == "0";
+          return lock_wait >= 200.0 && search_is_the_cancel_check && parts_add_up &&
+                 field[1].str() == field[4].str();
+        })));
 }
 
 TEST(SmacTest, dynamic_gear_change_penalty_and_downsampling_rescaling)
