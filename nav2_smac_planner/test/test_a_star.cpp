@@ -907,11 +907,18 @@ TEST(AStarTest, deadline_fatal_line_reports_lock_wait_and_search_state)
 TEST(AStarTest, deadline_fatal_line_adds_the_search_time_to_the_total)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
-  // A 10 ms budget and a cancel check (every 2nd iteration) that sleeps 2 ms: the search
-  // expands a few nodes and is far from the goal when the ceiling fires, at 10 ms or later.
+  // A 60 ms budget and a cancel check (every 2nd iteration) that sleeps 2 ms. The goal is
+  // behind a wall: the search has about 450 nodes to expand (some 225 checks, 450 ms of
+  // sleep) before its open set runs dry, so the ceiling fires mid-search, near iteration 58.
+  // The open map is no use here: that search reaches the goal in 26 iterations, 26 ms.
+  //
+  // createPath makes its first deadline check on entering the loop, with zero iterations,
+  // after the first cancel check and before the first expansion. The assertions below
+  // (iterations > 0, a scored node) therefore fail without a production defect only if this
+  // thread is stalled for the whole budget, about 58 ms, before that first check.
   ASSERT_DEATH(
   {
-    TimingSearch slow(10000, false, false, false, 0.010);
+    TimingSearch slow(10000, true, false, false, 0.060);
     slow.search.setPreSearchTimes(12.0, 34.0);
     slow.search.createPath(
       slow.path, slow.iterations, 0.0, []() {
@@ -928,9 +935,9 @@ TEST(AStarTest, deadline_fatal_line_adds_the_search_time_to_the_total)
           const double took = std::stod(line[1].str());
           const double search = std::stod(line[2].str());
           const double total = std::stod(line[3].str());
-          const bool search_ran = search >= 10.0 && std::stoi(line[4].str()) > 0;
+          const bool search_ran = search >= 60.0 && std::stoi(line[4].str()) > 0;
           const bool total_adds_search = std::abs(total - (34.0 + search)) < 0.15;
-          return search_ran && took == search && total_adds_search && total >= 44.0;
+          return search_ran && took == search && total_adds_search && total >= 94.0;
         })));
 }
 
