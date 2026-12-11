@@ -847,6 +847,11 @@ void searchAgainExpired(TimingSearch & used)
   used.search.setCollisionChecker(used.checker.get());
   used.search.setStart(2, 2, 0);
   used.search.setGoal(27, 27, 0);
+  // A planner starts every search with a zero count and an empty path. Left as the earlier
+  // search ended, an odd count would also move the first deadline check (every 2nd
+  // iteration) behind an expansion.
+  used.iterations = 0;
+  used.path.clear();
   used.search.createPath(used.path, used.iterations, 0.0, []() {return false;});
 }
 
@@ -864,6 +869,29 @@ TEST(AStarTest, fatal_log_values_not_measured_print_as_not_available)
     fatalLogHeuristicDistance(std::numeric_limits<float>::max()), "n/a (no node scored)");
   EXPECT_EQ(
     fatalLogHeuristicDistance(std::numeric_limits<float>::quiet_NaN()), "n/a (no node scored)");
+}
+
+TEST(AStarTest, fatal_log_prints_a_measured_value_as_it_is)
+{
+  using nav2_smac_planner::fatalLogMs;
+  using nav2_smac_planner::fatalLogHeuristicDistance;
+  // "n/a" stands for "nobody measured it" (not finite) and for nothing else. A negative
+  // duration was measured and is wrong; the fatal line shows it, sign included.
+  EXPECT_EQ(fatalLogMs(-3.21), "-3.2 ms");
+  EXPECT_EQ(fatalLogMs(-0.04), "-0.0 ms");
+  EXPECT_EQ(fatalLogMs(-0.0), "-0.0 ms");
+  EXPECT_EQ(fatalLogMs(-std::numeric_limits<double>::infinity()), "n/a");
+  // The longest finite values: cut to the buffer, still a terminated string
+  const std::string longest_ms = fatalLogMs(std::numeric_limits<double>::max());
+  EXPECT_EQ(longest_ms.size(), 63u);
+  EXPECT_EQ(longest_ms.rfind("17976931348623157", 0), 0u);
+  const std::string longest_negative_ms = fatalLogMs(std::numeric_limits<double>::lowest());
+  EXPECT_EQ(longest_negative_ms.size(), 63u);
+  EXPECT_EQ(longest_negative_ms.rfind("-17976931348623157", 0), 0u);
+  EXPECT_EQ(fatalLogHeuristicDistance(-1.5f), "-1.500");
+  EXPECT_EQ(
+    fatalLogHeuristicDistance(std::nextafter(std::numeric_limits<float>::max(), 0.0f)),
+    "340282326356119256160033759537265639424.000");
 }
 
 TEST(AStarTest, search_state_accessors_report_the_last_search)

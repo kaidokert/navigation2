@@ -29,6 +29,8 @@ namespace nav2_smac_planner
  * @brief A duration for a fatal log line
  * @param ms Duration in ms; not finite when nobody measured it
  * @return "12.3 ms", or "n/a" for a duration that was not measured
+ * @note "n/a" means not measured and nothing else: a negative duration is a measured, wrong
+ * value and is printed with its sign. A value too long for the buffer is cut, never overrun.
  */
 inline std::string fatalLogMs(const double ms)
 {
