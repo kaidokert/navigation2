@@ -24,6 +24,10 @@
 #include <cstdlib>
 #include <cstdio>
 #include <functional>
+#include <cmath>
+#include <ostream>
+#include <thread>
+#include <chrono>
 
 #ifdef __linux__
 #include <fcntl.h>
@@ -43,6 +47,8 @@
 #include "nav2_smac_planner/node_hybrid.hpp"
 #include "nav2_smac_planner/node_lattice.hpp"
 #include "nav2_smac_planner/a_star.hpp"
+#include "nav2_smac_planner/fatal_log_format.hpp"
+#include "nav2_core/planner_exceptions.hpp"
 #include "nav2_smac_planner/collision_checker.hpp"
 #include "ament_index_cpp/get_package_share_directory.hpp"
 
@@ -792,15 +798,187 @@ TEST(AStarTest, timing_flushes_deadline_without_initial_checkpoint)
     }, "SMAC_TIMING.*event.*deadline");
 }
 
+// A death test's stderr against an ECMAScript regex, with an optional check of its captures
+class StderrMatches : public testing::MatcherInterface<const std::string &>
+{
+public:
+  using Check = std::function<bool(const std::smatch &)>;
+  explicit StderrMatches(const std::string & pattern, Check check = {})
+  : pattern_(pattern), check_(check) {}
+
+  bool MatchAndExplain(
+    const std::string & text, testing::MatchResultListener * listener) const override
+  {
+    std::smatch match;
+    if (!std::regex_search(text, match, std::regex(pattern_))) {
+      *listener << "which has no match for: " << pattern_;
+      return false;
+    }
+    if (check_ && !check_(match)) {
+      *listener << "whose captured values fail the check: " << match[0].str();
+      return false;
+    }
+    return true;
+  }
+
+  void DescribeTo(std::ostream * os) const override {*os << "matches " << pattern_;}
+
+private:
+  std::string pattern_;
+  Check check_;
+};
+
+// Every field of the in-search fatal line, in order.
+// Captures: 1 = took ms, 2 = search ms, 3 = total, 4 = iterations, 5 = best heuristic distance.
+std::string deadlineFatalLine(const std::string & lock_wait, const std::string & setup)
+{
+  return "\\(took ([0-9]+\\.[0-9]) ms\\)! Costmap lock wait: " + lock_wait +
+         ", Pre-search setup: " + setup +
+         ", Search: ([0-9]+\\.[0-9]) ms, Total: (n/a|[0-9]+\\.[0-9] ms), Iterations: ([0-9]+), "
+         "Best heuristic dist: (n/a \\(no node scored\\)|[0-9]+\\.[0-9]{3}), "
+         "Queue size: [0-9]+, Path found: no \\(search still running\\)\\. Hard terminating";
+}
+
+// A search on a used A* object, set up again the way a planner does it, with an expired budget
+void searchAgainExpired(TimingSearch & used)
+{
+  int cap = 10000;
+  used.search.initialize(false, cap, 10, 2, 1e-12, 0.0, 1);
+  used.search.setCollisionChecker(used.checker.get());
+  used.search.setStart(2, 2, 0);
+  used.search.setGoal(27, 27, 0);
+  used.search.createPath(used.path, used.iterations, 0.0, []() {return false;});
+}
+
+TEST(AStarTest, fatal_log_values_not_measured_print_as_not_available)
+{
+  using nav2_smac_planner::fatalLogMs;
+  using nav2_smac_planner::fatalLogHeuristicDistance;
+  EXPECT_EQ(fatalLogMs(12.34), "12.3 ms");
+  EXPECT_EQ(fatalLogMs(0.0), "0.0 ms");
+  EXPECT_EQ(fatalLogMs(std::numeric_limits<double>::quiet_NaN()), "n/a");
+  EXPECT_EQ(fatalLogMs(std::numeric_limits<double>::infinity()), "n/a");
+  EXPECT_EQ(fatalLogHeuristicDistance(1.25f), "1.250");
+  EXPECT_EQ(fatalLogHeuristicDistance(0.0f), "0.000");
+  EXPECT_EQ(
+    fatalLogHeuristicDistance(std::numeric_limits<float>::max()), "n/a (no node scored)");
+  EXPECT_EQ(
+    fatalLogHeuristicDistance(std::numeric_limits<float>::quiet_NaN()), "n/a (no node scored)");
+}
+
+TEST(AStarTest, search_state_accessors_report_the_last_search)
+{
+  const float none = std::numeric_limits<float>::max();
+  TimingSearch reached;
+  // Before any search: no node scored, nothing queued
+  EXPECT_EQ(reached.search.getBestHeuristicDistance(), none);
+  EXPECT_EQ(reached.search.getQueueSize(), 0u);
+  reached.run();
+  ASSERT_TRUE(reached.found);
+  EXPECT_GE(reached.search.getBestHeuristicDistance(), 0.0f);
+  EXPECT_LT(reached.search.getBestHeuristicDistance(), 1.0f);   // the goal itself was scored
+  EXPECT_GT(reached.search.getQueueSize(), 0u);                 // open set left when it ended
+
+  // A wall between start and goal: the open set runs dry well short of the goal
+  TimingSearch blocked(10000, true);
+  blocked.run();
+  ASSERT_FALSE(blocked.found);
+  ASSERT_FALSE(blocked.threw);
+  EXPECT_GT(blocked.search.getBestHeuristicDistance(), 1.0f);
+  EXPECT_LT(blocked.search.getBestHeuristicDistance(), none);
+  EXPECT_EQ(blocked.search.getQueueSize(), 0u);
+}
+
 TEST(AStarTest, deadline_fatal_line_reports_lock_wait_and_search_state)
 {
   GTEST_FLAG_SET(death_test_style, "threadsafe");
+  // Reported: 12 ms lock wait inside 34 ms before the search. The budget expires at the first
+  // check, so the search time is about zero here: this pins the reported values and the field
+  // order only. The search time's part in the line is the next test's.
   ASSERT_DEATH(
   {
     TimingSearch expired(10000, false, false, false, 1e-12);
     expired.search.setPreSearchTimes(12.0, 34.0);
     expired.search.createPath(expired.path, expired.iterations, 0.0, []() {return false;});
-    }, "Costmap lock wait: 12\\.0 ms, Search: [0-9.]+ ms, Total: [0-9.]+ ms.*Path found: no");
+    },
+    testing::MakeMatcher(new StderrMatches(deadlineFatalLine("12\\.0 ms", "22\\.0 ms"))));
+}
+
+TEST(AStarTest, deadline_fatal_line_adds_the_search_time_to_the_total)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  // A 10 ms budget and a cancel check (every 2nd iteration) that sleeps 2 ms: the search
+  // expands a few nodes and is far from the goal when the ceiling fires, at 10 ms or later.
+  ASSERT_DEATH(
+  {
+    TimingSearch slow(10000, false, false, false, 0.010);
+    slow.search.setPreSearchTimes(12.0, 34.0);
+    slow.search.createPath(
+      slow.path, slow.iterations, 0.0, []() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+        return false;
+      });
+    },
+    testing::MakeMatcher(
+      new StderrMatches(
+        deadlineFatalLine("12\\.0 ms", "22\\.0 ms"), [](const std::smatch & line) {
+          if (line[3].str() == "n/a" || line[5].str().rfind("n/a", 0) == 0) {
+            return false;
+          }
+          const double took = std::stod(line[1].str());
+          const double search = std::stod(line[2].str());
+          const double total = std::stod(line[3].str());
+          const bool search_ran = search >= 10.0 && std::stoi(line[4].str()) > 0;
+          const bool total_adds_search = std::abs(total - (34.0 + search)) < 0.15;
+          return search_ran && took == search && total_adds_search && total >= 44.0;
+        })));
+}
+
+TEST(AStarTest, deadline_fatal_line_prints_not_available_when_the_caller_reports_no_times)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  // Smac2D and SmacLattice never report pre-search times
+  ASSERT_DEATH(
+  {
+    TimingSearch expired(10000, false, false, false, 1e-12);
+    expired.search.createPath(expired.path, expired.iterations, 0.0, []() {return false;});
+    },
+    testing::MakeMatcher(
+      new StderrMatches(
+        deadlineFatalLine("n/a", "n/a"), [](const std::smatch & line) {
+          return line[3].str() == "n/a";
+        })));
+}
+
+TEST(AStarTest, deadline_fatal_line_forgets_pre_search_times_of_an_earlier_search)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const auto not_available = []() {
+      return testing::MakeMatcher(
+        new StderrMatches(
+          deadlineFatalLine("n/a", "n/a"), [](const std::smatch & line) {
+            return line[3].str() == "n/a";
+          }));
+    };
+  // The earlier search returned
+  ASSERT_DEATH(
+  {
+    TimingSearch reused;
+    reused.search.setPreSearchTimes(12.0, 34.0);
+    reused.search.createPath(reused.path, reused.iterations, 0.0, []() {return false;});
+    searchAgainExpired(reused);
+    }, not_available());
+  // The earlier search threw (cancelled)
+  ASSERT_DEATH(
+  {
+    TimingSearch reused;
+    reused.search.setPreSearchTimes(12.0, 34.0);
+    try {
+      reused.search.createPath(reused.path, reused.iterations, 0.0, []() {return true;});
+    } catch (const nav2_core::PlannerCancelled &) {
+    }
+    searchAgainExpired(reused);
+    }, not_available());
 }
 
 TEST(AStarTest, timing_does_not_block_on_full_or_closed_stderr_pipe)

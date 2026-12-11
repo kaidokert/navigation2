@@ -43,6 +43,7 @@
 
 #include "rclcpp/rclcpp.hpp"
 #include "nav2_smac_planner/a_star.hpp"
+#include "nav2_smac_planner/fatal_log_format.hpp"
 using namespace std::chrono;  // NOLINT
 
 namespace nav2_smac_planner
@@ -541,6 +542,18 @@ bool AStarAlgorithm<NodeT>::createPath(
 {
   steady_clock::time_point start_time = steady_clock::now();
   SearchTiming timing(start_time, _max_planning_time, iterations, _queue);
+  // The caller's pre-search times describe this call only: forget them when it returns or
+  // throws, so a later search cannot print them as its own. Fatal-log context, nothing else.
+  struct PreSearchTimesReset
+  {
+    double & lock_wait_ms;
+    double & pre_search_ms;
+    ~PreSearchTimesReset()
+    {
+      lock_wait_ms = std::numeric_limits<double>::quiet_NaN();
+      pre_search_ms = std::numeric_limits<double>::quiet_NaN();
+    }
+  } pre_search_times_reset{_lock_wait_ms, _pre_search_ms};
   _tolerance = tolerance;
   _best_heuristic_node = {std::numeric_limits<float>::max(), 0};
   clearQueue();
@@ -616,12 +629,14 @@ bool AStarAlgorithm<NodeT>::createPath(
         RCLCPP_FATAL(
           rclcpp::get_logger("SmacPlannerHybrid"),
           "CRITICAL TIMING FAILURE: SmacPlannerHybrid exceeded hard planning time ceiling of "
-          "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Search: %.1f ms, "
-          "Total: %.1f ms, Iterations: %i, Best heuristic dist: %.3f, "
+          "%.1f ms (took %.1f ms)! Costmap lock wait: %s, Pre-search setup: %s, "
+          "Search: %.1f ms, Total: %s, Iterations: %i, Best heuristic dist: %s, "
           "Queue size: %zu, Path found: no (search still running). Hard terminating planner.",
           _max_planning_time * 1000.0, search_ms,
-          _lock_wait_ms, search_ms, _pre_search_ms + search_ms,
-          iterations, static_cast<double>(_best_heuristic_node.first), _queue.size());
+          fatalLogMs(_lock_wait_ms).c_str(),
+          fatalLogMs(_pre_search_ms - _lock_wait_ms).c_str(), search_ms,
+          fatalLogMs(_pre_search_ms + search_ms).c_str(), iterations,
+          fatalLogHeuristicDistance(_best_heuristic_node.first).c_str(), _queue.size());
         timing.emit("deadline", _queue.size());
         std::abort();
       }

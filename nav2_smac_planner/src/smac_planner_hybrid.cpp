@@ -24,6 +24,7 @@
 
 #include "Eigen/Core"
 #include "nav2_smac_planner/distance_heuristic_cache.hpp"
+#include "nav2_smac_planner/fatal_log_format.hpp"
 #include "nav2_smac_planner/smac_planner_hybrid.hpp"
 #include "nav2_core/planner_exceptions.hpp"
 
@@ -587,8 +588,10 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   // Note: All exceptions thrown are handled by the planner server and returned to the action
   bool path_found = false;
   const steady_clock::time_point search_start = steady_clock::now();
-  _a_star->setPreSearchTimes(
-    lock_wait_ms, duration<double, std::milli>(search_start - a).count());
+  // Lock wait plus everything up to here: downsampling, collision checker, start and goal
+  // (setGoal recomputes the obstacle heuristic when its cache does not apply).
+  const double pre_search_ms = duration<double, std::milli>(search_start - a).count();
+  _a_star->setPreSearchTimes(lock_wait_ms, pre_search_ms);
   try {
     path_found = _a_star->createPath(
       path, num_iterations,
@@ -602,8 +605,8 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
     trace_failure_reason = "cancelled";
     throw;
   }
-  const double search_ms =
-    duration<double, std::milli>(steady_clock::now() - search_start).count();
+  const steady_clock::time_point search_end = steady_clock::now();
+  const double search_ms = duration<double, std::milli>(search_end - search_start).count();
   if (!path_found) {
     if (_debug_visualizations) {
       geometry_msgs::msg::PoseArray msg;
@@ -687,18 +690,23 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   // Find how much time we have left to do smoothing
   steady_clock::time_point b = steady_clock::now();
   duration<double> time_span = duration_cast<duration<double>>(b - a);
+  // From the search's return to here: pose conversion, the raw plan and, with
+  // debug_visualizations, every expanded node converted and published.
+  const double post_search_ms = duration<double, std::milli>(b - search_end).count();
   if (_max_planning_time > 0.0 && time_span.count() >= _max_planning_time) {
     RCLCPP_FATAL(
       _logger,
       "CRITICAL TIMING FAILURE: SmacPlannerHybrid search exceeded hard planning ceiling of "
-      "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Search: %.1f ms, "
-      "Total: %.1f ms, Iterations: %i, Best heuristic dist: %.3f, Queue size: %zu, "
+      "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Pre-search setup: %.1f ms, "
+      "Search: %.1f ms, Post-search (path conversion and debug publishing): %.1f ms, "
+      "Total: %.1f ms, Iterations: %i, Best heuristic dist: %s, Queue size: %zu, "
       "Path found: yes (%zu poses). "
       "Hard terminating planner to prevent inoperable navigation.",
       _max_planning_time * 1000.0, time_span.count() * 1000.0,
-      lock_wait_ms, search_ms, time_span.count() * 1000.0, num_iterations,
-      static_cast<double>(_a_star->getBestHeuristicDistance()), _a_star->getQueueSize(),
-      plan.poses.size());
+      lock_wait_ms, pre_search_ms - lock_wait_ms, search_ms, post_search_ms,
+      time_span.count() * 1000.0, num_iterations,
+      fatalLogHeuristicDistance(_a_star->getBestHeuristicDistance()).c_str(),
+      _a_star->getQueueSize(), plan.poses.size());
     std::abort();
   }
   double time_remaining = _max_planning_time - static_cast<double>(time_span.count());
@@ -719,12 +727,17 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
     RCLCPP_FATAL(
       _logger,
       "CRITICAL TIMING FAILURE: SmacPlannerHybrid total planning exceeded hard ceiling of "
-      "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Search: %.1f ms, "
-      "Smoothing: %.1f ms, Total: %.1f ms, Iterations: %i, Path found: yes (%zu poses). "
+      "%.1f ms (took %.1f ms)! Costmap lock wait: %.1f ms, Pre-search setup: %.1f ms, "
+      "Search: %.1f ms, Post-search (path conversion and debug publishing): %.1f ms, "
+      "Smoothing: %.1f ms, Total: %.1f ms, Iterations: %i, Best heuristic dist: %s, "
+      "Queue size: %zu, Path found: yes (%zu poses). "
       "Hard terminating planner to prevent inoperable navigation.",
       _max_planning_time * 1000.0, total_time_span.count() * 1000.0,
-      lock_wait_ms, search_ms, duration<double, std::milli>(end_planning - b).count(),
-      total_time_span.count() * 1000.0, num_iterations, plan.poses.size());
+      lock_wait_ms, pre_search_ms - lock_wait_ms, search_ms, post_search_ms,
+      duration<double, std::milli>(end_planning - b).count(),
+      total_time_span.count() * 1000.0, num_iterations,
+      fatalLogHeuristicDistance(_a_star->getBestHeuristicDistance()).c_str(),
+      _a_star->getQueueSize(), plan.poses.size());
     std::abort();
   }
 
