@@ -133,6 +133,13 @@ public:
    */
   virtual void applyConstraints(models::ControlSequence & /*control_sequence*/) {}
 
+  /**
+   * @brief Model limits applied to rollout velocities after propagation (columns 1+).
+   * predict() calls it; the optimizer's actuation-delay propagation calls it too.
+   * @param state State whose vx / wz rollout velocities are limited
+   */
+  virtual void projectRollout(models::State & /*state*/) {}
+
 protected:
   float model_dt_{0.0};
   models::ControlConstraints control_constraints_{0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
@@ -192,7 +199,15 @@ public:
   void predict(models::State & state) override
   {
     MotionModel::predict(state);
+    projectRollout(state);
+  }
 
+  /**
+   * @brief The Ackermann cone on rollout velocities (columns 1+), see predict()
+   * @param state State whose wz rollout velocities are projected
+   */
+  void projectRollout(models::State & state) override
+  {
     // Project ROLLOUT wz (columns 1+; column 0 is the measured state) onto
     // the feasible Ackermann cone so scoring only rewards executable motion.
     //

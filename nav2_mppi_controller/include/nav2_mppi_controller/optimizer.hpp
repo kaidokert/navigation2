@@ -15,7 +15,9 @@
 #ifndef NAV2_MPPI_CONTROLLER__OPTIMIZER_HPP_
 #define NAV2_MPPI_CONTROLLER__OPTIMIZER_HPP_
 
+#include <array>
 #include <chrono>
+#include <deque>
 #include <limits>
 #include <cmath>
 #include <cstring>
@@ -139,8 +141,10 @@ public:
   /**
    * @brief Reset the optimization problem to initial conditions
    * @param Whether to reset the constraints to its base values
+   * @param reset_in_flight Whether to forget the published commands still in flight (actuation
+   * delay model). Only the in-cycle fallback() retry keeps them: they were already sent.
    */
-  void reset(bool reset_dynamic_speed_limits = true);
+  void reset(bool reset_dynamic_speed_limits = true, bool reset_in_flight = true);
 
   /**
    * @brief Reset internal state of all loaded critics on new plan or task reset
@@ -223,6 +227,35 @@ protected:
    * @param state fill state
    */
   void propagateStateVelocitiesFromInitials(models::State & state) const;
+
+  /**
+   * @brief Actuation-delay propagation (wz/vx_delay_s, wz/vx_lag_s; all default 0 = off).
+   * Commands are indexed by send time: send index s >= 0 is state.cvx/cwz column
+   * first_cmd_col + s (s = 0 is the command published this cycle); s < 0 are the commands
+   * already published and still in flight (in_flight_, newest last; the measured velocity
+   * when fewer are known). For a channel with delay steps D, rollout step j >= 1 is driven by
+   * send index j - D through the first-order lag; column 0 stays the measured velocity.
+   * A channel with delay and lag both 0 keeps the stock propagation (column j - 1, no lag).
+   * Candidate commands are acceleration-limited against the previous command in send order,
+   * in place; physical velocities are written to state.vx/wz only. The motion model's rollout
+   * projection (Ackermann cone) runs afterwards on the physical velocities.
+   * @param state State with candidate commands
+   * @param first_cmd_col Column of send index 0: offset in optimize(), 0 in the final check
+   * (its sequence is already shifted by offset)
+   */
+  void propagateDelayed(models::State & state, size_t first_cmd_col) const;
+
+  /// Rollout propagation (stock, or the actuation-delay model with slot 0 pinned when shifting).
+  void propagateRollouts(models::State & state) const;
+
+  /// The final check's propagation of its already-shifted sequence (stock or delay model).
+  void propagateFinalCheck(models::State & predicted) const;
+
+  /// Remember a published command (the actuation-delay model's in-flight buffer).
+  void pushInFlight(float vx, float wz);
+
+  /// Forget the in-flight buffer after an idle gap (ROS clock; a clock jump back is a gap).
+  void expireInFlight();
 
   /**
    * @brief Rollout velocities in state to poses
@@ -373,6 +406,21 @@ protected:
   static constexpr int kMaxFallbackRollouts = 64;  // GENERIC bound on final checks per cycle
   int fallback_rank_{-1};  // cost rank of the rollout the fallback emitted this cycle, else -1
   rclcpp::Clock fallback_warn_clock_{RCL_STEADY_TIME};  // throttles the fallback warning
+
+  // Actuation-delay model (FollowPath.{vx,wz}_delay_s / _lag_s, ROBOT, default 0 = off; read-only).
+  // delay_s: total time from publishing a command until it acts, rounded to model_dt steps
+  // (steps = max(1, round(delay_s / model_dt))). lag_s: first-order lag after the delay.
+  struct DelayChannel
+  {
+    bool active{false};
+    size_t steps{0};
+    float alpha{1.0f};
+  };
+  DelayChannel vx_delay_, wz_delay_;
+  bool delay_active_{false};
+  std::deque<std::array<float, 2>> in_flight_;  // published (vx, wz), newest last
+  std::optional<rclcpp::Time> in_flight_stamp_;  // ROS-clock time of the newest entry
+  float in_flight_gap_s_{0.15f};  // idle gap that forgets in_flight_ (3 x model_dt)
 
   // Optional diagnostics (FollowPath.trace_cycles / trace_rejections, GENERIC, default false)
   bool trace_cycles_{false};
