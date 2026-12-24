@@ -235,15 +235,26 @@ protected:
    * already published and still in flight (in_flight_, newest last; the measured velocity
    * when fewer are known). For a channel with delay steps D, rollout step j >= 1 is driven by
    * send index j - D through the first-order lag; column 0 stays the measured velocity.
-   * A channel with delay and lag both 0 keeps the stock propagation (column j - 1, no lag).
-   * Candidate commands are acceleration-limited against the previous command in send order,
-   * in place; physical velocities are written to state.vx/wz only. The motion model's rollout
-   * projection (Ackermann cone) runs afterwards on the physical velocities.
+   * With the model on, both channels take this path: a channel with delay and lag both 0 gets
+   * the stock timing (D = 2 with the control-sequence shift, alpha 1), so the two stay aligned.
+   * With limit, candidate commands are acceleration-limited against the previous command in
+   * send order, in place (the rollouts); the final check passes false and reads its sequence
+   * as published. Physical velocities are written to state.vx/wz only. The motion model's
+   * rollout projection (Ackermann cone) runs afterwards on the physical velocities.
    * @param state State with candidate commands
    * @param first_cmd_col Column of send index 0: offset in optimize(), 0 in the final check
    * (its sequence is already shifted by offset)
+   * @param limit Whether to acceleration-limit the candidate commands in place
    */
-  void propagateDelayed(models::State & state, size_t first_cmd_col) const;
+  void propagateDelayed(models::State & state, size_t first_cmd_col, bool limit) const;
+
+  /// With the model on: slot 0 of the sequence = the last published command (the send-order
+  /// start the rollouts were limited from), so constrainSequence limits what is published the same way.
+  void pinSequenceToSent(models::ControlSequence & sequence) const;
+
+  /// The newest published command, or the measured velocity when none is in flight.
+  float lastSentVx(float measured) const;
+  float lastSentWz(float measured) const;
 
   /// Rollout propagation (stock, or the actuation-delay model with slot 0 pinned when shifting).
   void propagateRollouts(models::State & state) const;
@@ -253,6 +264,11 @@ protected:
 
   /// Remember a published command (the actuation-delay model's in-flight buffer).
   void pushInFlight(float vx, float wz);
+
+  /// This cycle's command, committed to the buffer by commitInFlight() once the cycle's trace
+  /// (which re-runs the final check against the pre-cycle buffer) is published.
+  void queueInFlight(float vx, float wz);
+  void commitInFlight();
 
   /// Forget the in-flight buffer after an idle gap (ROS clock; a clock jump back is a gap).
   void expireInFlight();
@@ -419,6 +435,7 @@ protected:
   DelayChannel vx_delay_, wz_delay_;
   bool delay_active_{false};
   std::deque<std::array<float, 2>> in_flight_;  // published (vx, wz), newest last
+  std::optional<std::array<float, 2>> in_flight_pending_;  // this cycle's, until committed
   std::optional<rclcpp::Time> in_flight_stamp_;  // ROS-clock time of the newest entry
   float in_flight_gap_s_{0.15f};  // idle gap that forgets in_flight_ (3 x model_dt)
 

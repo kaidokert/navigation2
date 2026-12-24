@@ -268,18 +268,38 @@ void Optimizer::getParams()
   vx_delay_ = channel("vx", vx_delay, vx_lag);
   wz_delay_ = channel("wz", wz_delay, wz_lag);
   delay_active_ = vx_delay_.active || wz_delay_.active;
-  if (delay_active_ && isHolonomic()) {
-    RCLCPP_WARN(logger_, "Actuation-delay model is not implemented for holonomic models: off");
+  const char * off_reason = nullptr;
+  if (isHolonomic()) {
+    off_reason = "not implemented for holonomic models";
+  } else if (!s.shift_control_sequence) {
+    // Without the shift the buffer counts controller cycles, not model_dt steps.
+    off_reason = "needs the control-sequence shift (controller period == model_dt)";
+  } else if (max_steps == 0) {
+    off_reason = "needs time_steps > 3";
+  }
+  if (delay_active_ && off_reason) {
+    RCLCPP_WARN(logger_, "Actuation-delay model %s: off", off_reason);
+    delay_active_ = false;
+  }
+  if (!delay_active_) {
     vx_delay_ = DelayChannel{};
     wz_delay_ = DelayChannel{};
-    delay_active_ = false;
+  } else {
+    // Both channels on one path: the undelayed one at the stock timing, no lag, so the
+    // rollouts and the final check put its commands at the same steps as the delayed one's.
+    for (auto * ch : {&vx_delay_, &wz_delay_}) {
+      if (!ch->active) {
+        ch->active = true;
+        ch->steps = std::min(stock_steps, max_steps);
+        ch->alpha = 1.0f;
+      }
+    }
   }
   in_flight_gap_s_ = 3.0f * s.model_dt;
   if (delay_active_) {
     RCLCPP_INFO(logger_,
-      "Actuation-delay model on: vx %zu steps alpha %.3f%s, wz %zu steps alpha %.3f%s",
-      vx_delay_.steps, vx_delay_.alpha, vx_delay_.active ? "" : " (off)",
-      wz_delay_.steps, wz_delay_.alpha, wz_delay_.active ? "" : " (off)");
+      "Actuation-delay model on: vx %zu steps alpha %.3f, wz %zu steps alpha %.3f",
+      vx_delay_.steps, vx_delay_.alpha, wz_delay_.steps, wz_delay_.alpha);
   }
 }
 
@@ -356,6 +376,7 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
   trace_optimize_wall_s_ = -1.0;
   prepare(robot_pose, robot_speed, plan, goal, goal_checker);
   fallback_rank_ = -1;
+  in_flight_pending_.reset();
   expireInFlight();
 
   const bool tracing = trace_cycles_ || trace_rejections_;
@@ -389,13 +410,15 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
       optimize(diag);
     } while (fallback(critics_data_.fail_flag));
   } catch (const nav2_core::NoValidControl &) {
-    in_flight_.clear();  // no command this cycle: the controller server stops the robot
-    in_flight_stamp_.reset();
     if (tracing) {
       trace_optimize_wall_s_ = std::chrono::duration<double>(
         std::chrono::steady_clock::now() - trace_eval_start_).count();
       publishTrace(nav2_critics_msgs::msg::MppiCycle::RESULT_ALL_ROLLOUTS_COLLIDE, nullptr);
     }
+    // No command from MPPI this cycle: the controller server publishes zero (and keeps going
+    // within its failure tolerance), so zero is what is in flight.
+    queueInFlight(0.0f, 0.0f);
+    commitInFlight();
     throw;
   }
   if (tracing) {
@@ -435,6 +458,7 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
         nav2_critics_msgs::msg::MppiCycle::RESULT_REJECTED_NONFINITE :
         nav2_critics_msgs::msg::MppiCycle::RESULT_REJECTED_COLLISION, nullptr);
     }
+    commitInFlight();  // the zero queued by the rejection
     throw;
   }
   if (tracing) {
@@ -442,6 +466,7 @@ geometry_msgs::msg::TwistStamped Optimizer::evalControl(
       fallback_rank_ >= 0 ? nav2_critics_msgs::msg::MppiCycle::RESULT_ACCEPTED_FALLBACK :
       nav2_critics_msgs::msg::MppiCycle::RESULT_ACCEPTED, &control);
   }
+  commitInFlight();  // after the trace: its final-check replays use the pre-cycle buffer
 
   // [G] FINAL CMD_VEL
   if (diag) {
@@ -594,19 +619,15 @@ void Optimizer::propagateRollouts(models::State & state) const
     updateStateVelocities(state);
     return;
   }
-  const size_t offset = settings_.shift_control_sequence ? 1 : 0;
-  // Slot 0 with the shift is the command already published last cycle (never published again):
-  // no noise there, so it adds no cost and the update keeps it.
-  if (offset == 1 && state.cvx.shape(1) > 0) {
-    if (vx_delay_.active) {
-      xt::view(state.cvx, xt::all(), 0) = control_sequence_.vx(0);
-    }
-    if (wz_delay_.active) {
-      xt::view(state.cwz, xt::all(), 0) = control_sequence_.wz(0);
-    }
+  // The model is on only with the shift (getParams): slot 0 is the command published last
+  // cycle (never published again). Pinned to it, with no noise there: it adds no cost, the
+  // update keeps it, and the candidates are limited from it in send order.
+  if (state.cvx.shape(1) > 0) {
+    xt::view(state.cvx, xt::all(), 0) = lastSentVx(static_cast<float>(state.speed.linear.x));
+    xt::view(state.cwz, xt::all(), 0) = lastSentWz(static_cast<float>(state.speed.angular.z));
   }
   updateInitialStateVelocities(state);
-  propagateDelayed(state, offset);
+  propagateDelayed(state, 1, true);
 }
 
 void Optimizer::propagateFinalCheck(models::State & predicted) const
@@ -616,12 +637,30 @@ void Optimizer::propagateFinalCheck(models::State & predicted) const
     return;
   }
   // Same propagation as the rollouts: the final check's sequence is already shifted, so its
-  // column 0 is the command published this cycle (send index 0).
+  // column 0 is the command published this cycle (send index 0). Read as published: the
+  // sequence was limited from the last sent command by pinSequenceToSent + constrainSequence.
   updateInitialStateVelocities(predicted);
-  propagateDelayed(predicted, 0);
+  propagateDelayed(predicted, 0, false);
 }
 
-void Optimizer::propagateDelayed(models::State & state, size_t first_cmd_col) const
+float Optimizer::lastSentVx(float measured) const
+{
+  return in_flight_.empty() ? measured : in_flight_.back()[0];
+}
+
+float Optimizer::lastSentWz(float measured) const
+{
+  return in_flight_.empty() ? measured : in_flight_.back()[1];
+}
+
+void Optimizer::pinSequenceToSent(models::ControlSequence & sequence) const
+{
+  if (!delay_active_ || sequence.vx.shape(0) == 0) {return;}
+  sequence.vx(0) = lastSentVx(static_cast<float>(state_.speed.linear.x));
+  sequence.wz(0) = lastSentWz(static_cast<float>(state_.speed.angular.z));
+}
+
+void Optimizer::propagateDelayed(models::State & state, size_t first_cmd_col, bool limit) const
 {
   const auto & c = settings_.constraints;
   const float dt = settings_.model_dt;
@@ -648,8 +687,8 @@ void Optimizer::propagateDelayed(models::State & state, size_t first_cmd_col) co
     };
   const auto first = std::min(first_cmd_col, ccols - 1);
   for (size_t i = 0; i != rows; ++i) {
-    // Candidate commands of a delayed channel, limited in send order from the last sent one.
-    if (vx_delay_.active) {
+    // Candidate commands, limited in send order from the last sent one (rollouts only).
+    if (limit) {
       float last = past_vx(1);
       for (size_t col = first; col < ccols; ++col) {
         float & v = state.cvx(i, col);
@@ -657,7 +696,7 @@ void Optimizer::propagateDelayed(models::State & state, size_t first_cmd_col) co
         last = v;
       }
     }
-    if (wz_delay_.active) {
+    if (limit) {
       float last = past_wz(1);
       for (size_t col = first; col < ccols; ++col) {
         float & w = state.cwz(i, col);
@@ -667,26 +706,19 @@ void Optimizer::propagateDelayed(models::State & state, size_t first_cmd_col) co
     }
     float vx = state.vx(i, 0);
     float wz = state.wz(i, 0);
+    // Both channels are on this path whenever the model is on (getParams).
     for (size_t j = 1; j != cols; ++j) {
-      if (vx_delay_.active) {
+      {
         const long s = static_cast<long>(j) - static_cast<long>(vx_delay_.steps);
         const float raw = s < 0 ? past_vx(static_cast<size_t>(-s)) :
           state.cvx(i, std::min(first + static_cast<size_t>(s), ccols - 1));
         vx += vx_delay_.alpha * (raw - vx);
-      } else {
-        float & cv = state.cvx(i, std::min(j - 1, ccols - 1));
-        cv = limit_vx(cv, vx);
-        vx = cv;
       }
-      if (wz_delay_.active) {
+      {
         const long s = static_cast<long>(j) - static_cast<long>(wz_delay_.steps);
         const float raw = s < 0 ? past_wz(static_cast<size_t>(-s)) :
           state.cwz(i, std::min(first + static_cast<size_t>(s), ccols - 1));
         wz += wz_delay_.alpha * (raw - wz);
-      } else {
-        float & cw = state.cwz(i, std::min(j - 1, ccols - 1));
-        cw = limit_wz(cw, wz);
-        wz = cw;
       }
       state.vx(i, j) = vx;
       state.wz(i, j) = wz;
@@ -709,6 +741,20 @@ void Optimizer::pushInFlight(float vx, float wz)
   }
 }
 
+void Optimizer::queueInFlight(float vx, float wz)
+{
+  if (!delay_active_) {return;}
+  in_flight_pending_ = std::array<float, 2>{vx, wz};
+}
+
+void Optimizer::commitInFlight()
+{
+  if (!in_flight_pending_) {return;}
+  const auto c = *in_flight_pending_;
+  in_flight_pending_.reset();
+  pushInFlight(c[0], c[1]);
+}
+
 void Optimizer::expireInFlight()
 {
   if (!delay_active_ || !in_flight_stamp_) {return;}
@@ -728,6 +774,9 @@ void Optimizer::expireInFlight()
 
 void Optimizer::applyControlSequenceConstraints()
 {
+  // With the delay model: limit what is published from the last sent command, as the rollouts
+  // and the final check assume (slot 0 is never published again with the shift).
+  pinSequenceToSent(control_sequence_);
   constrainSequence(control_sequence_);
 }
 
@@ -1224,7 +1273,7 @@ geometry_msgs::msg::TwistStamped Optimizer::getValidatedControlFromSequenceAsTwi
       const auto control = getControlFromSequenceAsTwist(stamp);
       control_history_.back() = {static_cast<float>(control.twist.linear.x),
         static_cast<float>(control.twist.linear.y), static_cast<float>(control.twist.angular.z)};
-      pushInFlight(static_cast<float>(control.twist.linear.x),
+      queueInFlight(static_cast<float>(control.twist.linear.x),
         static_cast<float>(control.twist.angular.z));
       return control;
     }
@@ -1236,7 +1285,7 @@ geometry_msgs::msg::TwistStamped Optimizer::getValidatedControlFromSequenceAsTwi
       const auto control = getControlFromSequenceAsTwist(stamp);
       control_history_.back() = {static_cast<float>(control.twist.linear.x),
         static_cast<float>(control.twist.linear.y), static_cast<float>(control.twist.angular.z)};
-      pushInFlight(static_cast<float>(control.twist.linear.x),
+      queueInFlight(static_cast<float>(control.twist.linear.x),
         static_cast<float>(control.twist.angular.z));
       return control;
     }
@@ -1247,8 +1296,7 @@ geometry_msgs::msg::TwistStamped Optimizer::getValidatedControlFromSequenceAsTwi
   }
   control_sequence_.reset(settings_.time_steps);
   control_history_.fill({0.0f, 0.0f, 0.0f});
-  in_flight_.clear();  // nothing published: the controller server stops the robot
-  in_flight_stamp_.reset();
+  queueInFlight(0.0f, 0.0f);  // nothing from MPPI: the controller server publishes zero
   throw nav2_core::NoValidControl("Final MPPI control sequence is not collision-free");
 }
 
