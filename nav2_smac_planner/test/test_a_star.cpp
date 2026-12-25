@@ -2371,19 +2371,68 @@ TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
+// OMPL curve spaces that count curve solves: OMPL's cached interpolate overload solves the curve
+// on a call with firstTime set and t strictly inside (0, 1). Their four-argument interpolate goes
+// through this overload, so the counts cover both entry points.
+class CountingReedsSheppSpace : public ompl::base::ReedsSheppStateSpace
+{
+public:
+  using ompl::base::ReedsSheppStateSpace::ReedsSheppStateSpace;
+  using ompl::base::ReedsSheppStateSpace::interpolate;
+  void interpolate(
+    const ompl::base::State * from, const ompl::base::State * to, const double t,
+    bool & firstTime, ReedsSheppPath & path, ompl::base::State * state) const override
+  {
+    if (firstTime && t > 0.0 && t < 1.0) {
+      ++solves;
+    }
+    ompl::base::ReedsSheppStateSpace::interpolate(from, to, t, firstTime, path, state);
+  }
+  mutable int solves{0};
+};
+
+class CountingDubinsSpace : public ompl::base::DubinsStateSpace
+{
+public:
+  using ompl::base::DubinsStateSpace::DubinsStateSpace;
+  using ompl::base::DubinsStateSpace::interpolate;
+  void interpolate(
+    const ompl::base::State * from, const ompl::base::State * to, const double t,
+    bool & firstTime, DubinsPath & path, ompl::base::State * state) const override
+  {
+    if (firstTime && t > 0.0 && t < 1.0) {
+      ++solves;
+    }
+    ompl::base::DubinsStateSpace::interpolate(from, to, t, firstTime, path, state);
+  }
+  mutable int solves{0};
+};
+
 // AnalyticCurveSampler (getAnalyticPath's sampling, #542) must write, bit for bit, the state that
 // OMPL's four-argument interpolate(from, to, t, state) writes: for Reeds-Shepp, for asymmetric and
 // symmetric Dubins (forward and reverse_only headings) and for a plain SE2 space; at the endpoints,
-// outside [0, 1] and at interior t, in any order. A sampler that solved a different curve (e.g.
-// dubins(from, to) without the symmetric choice) or reused a stale one would fail this.
+// outside [0, 1] and at interior t, with the curve first solved at the first interior t or at a
+// mid-curve t. A sampler that solved a different curve (e.g. dubins(from, to) without the
+// symmetric choice), reused a stale one or skipped an endpoint copy fails the comparison, and one
+// that re-solved the curve per sample fails the solve count.
 TEST(AStarTest, analytic_curve_sampler_matches_ompl_interpolate)
 {
-  const std::vector<std::pair<std::string, ompl::base::StateSpacePtr>> spaces = {
-    {"reeds_shepp_r6", std::make_shared<ompl::base::ReedsSheppStateSpace>(6.0)},
-    {"reeds_shepp_r28", std::make_shared<ompl::base::ReedsSheppStateSpace>(28.0)},
-    {"dubins_r6", std::make_shared<ompl::base::DubinsStateSpace>(6.0)},
-    {"dubins_r6_symmetric", std::make_shared<ompl::base::DubinsStateSpace>(6.0, true)},
-    {"se2", std::make_shared<ompl::base::SE2StateSpace>()}};
+  auto rs6 = std::make_shared<CountingReedsSheppSpace>(6.0);
+  auto rs28 = std::make_shared<CountingReedsSheppSpace>(28.0);
+  auto dubins6 = std::make_shared<CountingDubinsSpace>(6.0);
+  auto dubins6_sym = std::make_shared<CountingDubinsSpace>(6.0, true);
+  struct NamedSpace
+  {
+    std::string name;
+    ompl::base::StateSpacePtr space;
+    const int * solves;  // nullptr: not a curve space, nothing to count
+  };
+  const std::vector<NamedSpace> spaces = {
+    {"reeds_shepp_r6", rs6, &rs6->solves},
+    {"reeds_shepp_r28", rs28, &rs28->solves},
+    {"dubins_r6", dubins6, &dubins6->solves},
+    {"dubins_r6_symmetric", dubins6_sym, &dubins6_sym->solves},
+    {"se2", std::make_shared<ompl::base::SE2StateSpace>(), nullptr}};
   const double deg = M_PI / 180.0;
   // (x, y, yaw) in grid cells. reverse_only candidates add pi to both headings.
   const std::vector<std::array<double, 6>> pairs = {
@@ -2394,32 +2443,47 @@ TEST(AStarTest, analytic_curve_sampler_matches_ompl_interpolate)
     {10.0, 15.0, 355.0 * deg, 20.0, 15.0, 5.0 * deg},   // heading wrap
     {0.3, 10.0, 135.0 * deg, 0.3, 15.0, 45.0 * deg},    // arc dipping below x = 0
     {50.0, 50.0, 1.0, 50.2, 50.1, 1.05}};               // nearly the same state
-  std::vector<double> ts = {-0.5, 0.0, 1e-9, 1.0 - 1e-9, 1.0, 1.5};
+  // Order A: endpoints and out-of-range t before the first interior t, then getAnalyticPath's
+  // float fractions, then all of it reversed. Order B: the curve is first solved mid-curve.
+  std::vector<double> forward = {-0.5, 0.0, 1e-9, 1.0 - 1e-9, 1.0, 1.5};
   for (int i = 0; i <= 97; ++i) {
-    ts.push_back(static_cast<double>(static_cast<float>(i) / 97.0f));  // getAnalyticPath's float t
+    forward.push_back(static_cast<double>(static_cast<float>(i) / 97.0f));
   }
-  std::vector<double> shuffled(ts.rbegin(), ts.rend());  // order must not matter
-  ts.insert(ts.end(), shuffled.begin(), shuffled.end());
+  std::vector<double> order_a(forward);
+  order_a.insert(order_a.end(), forward.rbegin(), forward.rend());
+  std::vector<double> order_b = {0.5, 1.0, 0.0, 0.25, -0.5, 1.5, 0.75};
+  order_b.insert(order_b.end(), order_a.begin(), order_a.end());
 
   for (const auto & named : spaces) {
-    const auto & space = named.second;
+    const auto & space = named.space;
     for (const auto & p : pairs) {
-      ompl::base::ScopedState<> from(space), to(space), expected(space), actual(space);
-      from[0] = p[0];
-      from[1] = p[1];
-      from[2] = p[2];
-      to[0] = p[3];
-      to[1] = p[4];
-      to[2] = p[5];
-      nav2_smac_planner::AnalyticCurveSampler sampler(space, from.get(), to.get());
-      for (const double t : ts) {
-        space->interpolate(from.get(), to.get(), t, expected.get());
-        sampler.interpolate(t, actual.get());
-        for (unsigned int k = 0; k < 3; ++k) {
-          // Exact equality: the same operation on the same inputs.
-          EXPECT_EQ(expected[k], actual[k])
-            << named.first << " from (" << p[0] << ", " << p[1] << ", " << p[2] << ") to ("
-            << p[3] << ", " << p[4] << ", " << p[5] << ") t " << t << " component " << k;
+      for (const auto * ts : {&order_a, &order_b}) {
+        ompl::base::ScopedState<> from(space), to(space), actual(space);
+        from[0] = p[0];
+        from[1] = p[1];
+        from[2] = p[2];
+        to[0] = p[3];
+        to[1] = p[4];
+        to[2] = p[5];
+        std::vector<ompl::base::ScopedState<>> expected;
+        for (const double t : *ts) {
+          expected.emplace_back(space);
+          space->interpolate(from.get(), to.get(), t, expected.back().get());
+        }
+        const int solves_before = named.solves ? *named.solves : 0;
+        nav2_smac_planner::AnalyticCurveSampler sampler(space, from.get(), to.get());
+        for (size_t i = 0; i < ts->size(); ++i) {
+          sampler.interpolate((*ts)[i], actual.get());
+          for (unsigned int k = 0; k < 3; ++k) {
+            // Exact equality: the same operation on the same inputs.
+            EXPECT_EQ(expected[i][k], actual[k])
+              << named.name << " from (" << p[0] << ", " << p[1] << ", " << p[2] << ") to ("
+              << p[3] << ", " << p[4] << ", " << p[5] << ") t " << (*ts)[i] << " component " << k;
+          }
+        }
+        if (named.solves) {
+          EXPECT_EQ(*named.solves - solves_before, 1)
+            << named.name << ": the sampler must solve the curve exactly once";
         }
       }
     }
