@@ -2372,7 +2372,7 @@ TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
 }
 
 // OMPL curve spaces that count curve solves: OMPL's cached interpolate overload solves the curve
-// on a call with firstTime set and t strictly inside (0, 1). Their four-argument interpolate goes
+// on a call with firstTime set and t neither >= 1 nor <= 0. Their four-argument interpolate goes
 // through this overload, so the counts cover both entry points.
 class CountingReedsSheppSpace : public ompl::base::ReedsSheppStateSpace
 {
@@ -2383,7 +2383,7 @@ public:
     const ompl::base::State * from, const ompl::base::State * to, const double t,
     bool & firstTime, ReedsSheppPath & path, ompl::base::State * state) const override
   {
-    if (firstTime && t > 0.0 && t < 1.0) {
+    if (firstTime && !(t >= 1.0) && !(t <= 0.0)) {  // OMPL's own endpoint tests
       ++solves;
     }
     ompl::base::ReedsSheppStateSpace::interpolate(from, to, t, firstTime, path, state);
@@ -2400,7 +2400,7 @@ public:
     const ompl::base::State * from, const ompl::base::State * to, const double t,
     bool & firstTime, DubinsPath & path, ompl::base::State * state) const override
   {
-    if (firstTime && t > 0.0 && t < 1.0) {
+    if (firstTime && !(t >= 1.0) && !(t <= 0.0)) {  // OMPL's own endpoint tests
       ++solves;
     }
     ompl::base::DubinsStateSpace::interpolate(from, to, t, firstTime, path, state);
@@ -2442,9 +2442,11 @@ TEST(AStarTest, analytic_curve_sampler_matches_ompl_interpolate)
     {50.0, 50.0, 0.0, 50.0, 56.0, M_PI},                // turn-around
     {10.0, 15.0, 355.0 * deg, 20.0, 15.0, 5.0 * deg},   // heading wrap
     {0.3, 10.0, 135.0 * deg, 0.3, 15.0, 45.0 * deg},    // arc dipping below x = 0
-    {50.0, 50.0, 1.0, 50.2, 50.1, 1.05}};               // nearly the same state
+    {50.0, 50.0, 1.0, 50.2, 50.1, 1.05},                // nearly the same state
+    {50.0, 50.0, 1.0, 50.0, 50.0, 1.0}};                // from == to: a zero-length curve
   // Order A: endpoints and out-of-range t before the first interior t, then getAnalyticPath's
   // float fractions, then all of it reversed. Order B: the curve is first solved mid-curve.
+  // Order C: endpoints and out-of-range t only, which never solve the curve.
   std::vector<double> forward = {-0.5, 0.0, 1e-9, 1.0 - 1e-9, 1.0, 1.5};
   for (int i = 0; i <= 97; ++i) {
     forward.push_back(static_cast<double>(static_cast<float>(i) / 97.0f));
@@ -2453,11 +2455,15 @@ TEST(AStarTest, analytic_curve_sampler_matches_ompl_interpolate)
   order_a.insert(order_a.end(), forward.rbegin(), forward.rend());
   std::vector<double> order_b = {0.5, 1.0, 0.0, 0.25, -0.5, 1.5, 0.75};
   order_b.insert(order_b.end(), order_a.begin(), order_a.end());
+  const std::vector<double> order_c = {0.0, 1.0, -0.5, 1.5, 1.0, 0.0};
+  const std::vector<std::pair<const std::vector<double> *, int>> orders = {
+    {&order_a, 1}, {&order_b, 1}, {&order_c, 0}};  // (t values, curve solves expected)
 
   for (const auto & named : spaces) {
     const auto & space = named.space;
     for (const auto & p : pairs) {
-      for (const auto * ts : {&order_a, &order_b}) {
+      for (const auto & order : orders) {
+        const std::vector<double> * ts = order.first;
         ompl::base::ScopedState<> from(space), to(space), actual(space);
         from[0] = p[0];
         from[1] = p[1];
@@ -2482,10 +2488,130 @@ TEST(AStarTest, analytic_curve_sampler_matches_ompl_interpolate)
           }
         }
         if (named.solves) {
-          EXPECT_EQ(*named.solves - solves_before, 1)
-            << named.name << ": the sampler must solve the curve exactly once";
+          EXPECT_EQ(*named.solves - solves_before, order.second)
+            << named.name << ": the sampler must solve the curve once, and only for interior t";
         }
       }
     }
   }
+}
+
+// getAnalyticPath must sample each candidate curve through one solve (#542), and its proposed
+// poses must be the ones the plain OMPL spaces give: Reeds-Shepp, forward Dubins and reverse_only
+// Dubins (+pi heading offset). Reverting getAnalyticPath to the per-sample four-argument
+// interpolate, or building the sampler inside the sample loop, solves once per sample and fails.
+TEST(AStarTest, get_analytic_path_solves_each_curve_once)
+{
+  using Node = nav2_smac_planner::NodeHybrid;
+  auto lnode = std::make_shared<rclcpp_lifecycle::LifecycleNode>("analytic_solve_once_test");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>("analytic_solve_once_map");
+  costmap_ros->set_parameter(rclcpp::Parameter("plugins", std::vector<std::string>{}));
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  auto * costmap = costmap_ros->getCostmap();
+  costmap->resizeMap(100, 100, 0.1, 0.0, 0.0);
+  std::fill_n(
+    costmap->getCharMap(), costmap->getSizeInCellsX() * costmap->getSizeInCellsY(),
+    nav2_costmap_2d::FREE_SPACE);
+
+  const unsigned int size_theta = 72;
+  nav2_smac_planner::GridCollisionChecker checker(costmap_ros, size_theta, lnode);
+  checker.setFootprint(nav2_costmap_2d::Footprint(), true, 0.0);
+
+  nav2_smac_planner::SearchInfo info;
+  info.minimum_turning_radius = 6.0f;
+  info.non_straight_penalty = 1.0f;
+  info.change_penalty = 0.0f;
+  info.reverse_penalty = 1.0f;
+  info.cost_penalty = 2.0f;
+  info.analytic_expansion_ratio = 3.5f;
+  info.analytic_expansion_max_length = 500.0f;
+  info.analytic_expansion_max_cost = 250.0f;
+
+  unsigned int size_x = 100u;
+  unsigned int size_y = 100u;
+  unsigned int size_th = size_theta;
+  Node::initMotionModel(
+    nav2_smac_planner::MotionModel::REEDS_SHEPP, size_x, size_y, size_th, info);
+  Node::precomputeDistanceHeuristic(
+    25.0f, nav2_smac_planner::MotionModel::REEDS_SHEPP, size_theta, info);
+  Node::resetObstacleHeuristic(costmap_ros, 50u, 50u, 50u, 62u, costmap);
+
+  nav2_smac_planner::AStarAlgorithm<Node>::Graph graph;
+  const uint64_t max_index =
+    static_cast<uint64_t>(size_x) * static_cast<uint64_t>(size_y) * size_theta;
+  auto getter = [&graph, max_index](const uint64_t & index, Node * & node_rtn) -> bool {
+      if (index >= max_index) {
+        return false;
+      }
+      auto it = graph.find(index);
+      if (it == graph.end()) {
+        node_rtn = &(graph.emplace(index, Node(index)).first->second);
+        return true;
+      }
+      node_rtn = &(it->second);
+      return true;
+    };
+
+  nav2_smac_planner::AnalyticExpansion<Node> expansion(
+    nav2_smac_planner::MotionModel::REEDS_SHEPP, info, false, size_theta);
+  expansion.setCollisionChecker(&checker);
+
+  const double radius = info.minimum_turning_radius;
+  auto counting_rs = std::make_shared<CountingReedsSheppSpace>(radius);
+  auto counting_dubins = std::make_shared<CountingDubinsSpace>(radius);
+  struct Case
+  {
+    std::string name;
+    ompl::base::StateSpacePtr reference;  // plain OMPL space
+    ompl::base::StateSpacePtr counted;
+    const int * solves;
+    std::array<float, 6> poses;  // start x, y, bin; goal x, y, bin
+    bool reverse_only;
+  };
+  const std::vector<Case> cases = {
+    {"reeds_shepp_lateral_shift", std::make_shared<ompl::base::ReedsSheppStateSpace>(radius),
+      counting_rs, &counting_rs->solves, {50.0f, 50.0f, 0.0f, 50.0f, 62.0f, 0.0f}, false},
+    {"dubins_forward_turn", std::make_shared<ompl::base::DubinsStateSpace>(radius),
+      counting_dubins, &counting_dubins->solves, {50.0f, 50.0f, 0.0f, 70.0f, 60.0f, 18.0f}, false},
+    {"dubins_reverse_only", std::make_shared<ompl::base::DubinsStateSpace>(radius),
+      counting_dubins, &counting_dubins->solves, {50.0f, 50.0f, 0.0f, 38.0f, 50.0f, 0.0f}, true}};
+
+  auto run = [&](const Case & c, const ompl::base::StateSpacePtr & space) {
+      graph.clear();
+      Node * start = nullptr;
+      Node * goal = nullptr;
+      getter(
+        Node::getIndex(
+          static_cast<unsigned int>(c.poses[0]), static_cast<unsigned int>(c.poses[1]),
+          static_cast<unsigned int>(c.poses[2])), start);
+      start->setPose(Node::Coordinates(c.poses[0], c.poses[1], c.poses[2]));
+      getter(
+        Node::getIndex(
+          static_cast<unsigned int>(c.poses[3]), static_cast<unsigned int>(c.poses[4]),
+          static_cast<unsigned int>(c.poses[5])), goal);
+      goal->setPose(Node::Coordinates(c.poses[3], c.poses[4], c.poses[5]));
+      std::vector<Node::Coordinates> poses;
+      for (const auto & n : expansion.getAnalyticPath(start, goal, getter, space, c.reverse_only)) {
+        poses.push_back(n.proposed_coords);
+      }
+      return poses;
+    };
+
+  for (const auto & c : cases) {
+    const auto reference = run(c, c.reference);
+    const int solves_before = *c.solves;
+    const auto counted = run(c, c.counted);
+    // Several samples, so a per-sample solve would count more than one.
+    ASSERT_GT(reference.size(), 2u) << c.name;
+    EXPECT_EQ(*c.solves - solves_before, 1) << c.name << ": one curve solve per candidate";
+    ASSERT_EQ(reference.size(), counted.size()) << c.name;
+    for (size_t i = 0; i < reference.size(); ++i) {
+      EXPECT_EQ(reference[i].x, counted[i].x) << c.name << " sample " << i;
+      EXPECT_EQ(reference[i].y, counted[i].y) << c.name << " sample " << i;
+      EXPECT_EQ(reference[i].theta, counted[i].theta) << c.name << " sample " << i;
+    }
+  }
+
+  Node::destroyStaticAssets();
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }

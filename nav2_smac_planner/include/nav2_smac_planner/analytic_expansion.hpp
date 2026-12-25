@@ -43,8 +43,13 @@ namespace nav2_smac_planner
  * For Reeds-Shepp and Dubins, endpoints (t <= 0, t >= 1) are copied as their four-argument call
  * copies them; between them, OMPL's own cached overload interpolate(from, to, t, firstTime, path,
  * state) solves the curve on its first call (its symmetric-Dubins choice included) and reuses it.
- * Other state spaces use the four-argument call for every t. from and to must outlive the sampler
- * and stay unchanged while it is used.
+ * Other state spaces use the four-argument call for every t.
+ * Contract: state_space, from and to are non-null; from and to outlive the sampler and stay
+ * unchanged while it is used; state is non-null and is neither from nor to. A subclass of
+ * ReedsSheppStateSpace or DubinsStateSpace is sampled through the six-argument
+ * interpolate(from, to, t, firstTime, path, state), not its four-argument one: a subclass that
+ * changes interpolation must override the six-argument overload. nav2_smac_planner constructs only
+ * the OMPL classes themselves.
  */
 class AnalyticCurveSampler
 {
@@ -53,6 +58,12 @@ public:
     const ompl::base::StateSpacePtr & state_space,
     const ompl::base::State * from,
     const ompl::base::State * to);
+
+  // Holds raw pointers into state_space and a cached curve for from/to: not copyable or movable.
+  AnalyticCurveSampler(const AnalyticCurveSampler &) = delete;
+  AnalyticCurveSampler & operator=(const AnalyticCurveSampler &) = delete;
+  AnalyticCurveSampler(AnalyticCurveSampler &&) = delete;
+  AnalyticCurveSampler & operator=(AnalyticCurveSampler &&) = delete;
 
   void interpolate(double t, ompl::base::State * state);
 
