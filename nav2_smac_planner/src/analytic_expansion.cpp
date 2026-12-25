@@ -29,6 +29,45 @@
 namespace nav2_smac_planner
 {
 
+AnalyticCurveSampler::AnalyticCurveSampler(
+  const ompl::base::StateSpacePtr & state_space,
+  const ompl::base::State * from,
+  const ompl::base::State * to)
+: state_space_(state_space),
+  from_(from),
+  to_(to),
+  reeds_shepp_space_(dynamic_cast<const ompl::base::ReedsSheppStateSpace *>(state_space.get())),
+  dubins_space_(dynamic_cast<const ompl::base::DubinsStateSpace *>(state_space.get()))
+{
+}
+
+void AnalyticCurveSampler::interpolate(const double t, ompl::base::State * state)
+{
+  if (!reeds_shepp_space_ && !dubins_space_) {
+    state_space_->interpolate(from_, to_, t, state);
+    return;
+  }
+  // Reeds-Shepp and Dubins: their four-argument call copies the endpoints on every call, the
+  // cached overload only on its first call, so copy them here for every t.
+  if (t >= 1.0) {
+    if (to_ != state) {
+      state_space_->copyState(state, to_);
+    }
+    return;
+  }
+  if (t <= 0.0) {
+    if (from_ != state) {
+      state_space_->copyState(state, from_);
+    }
+    return;
+  }
+  if (reeds_shepp_space_) {
+    reeds_shepp_space_->interpolate(from_, to_, t, first_time_, reeds_shepp_path_, state);
+  } else {
+    dubins_space_->interpolate(from_, to_, t, first_time_, dubins_path_, state);
+  }
+}
+
 namespace
 {
 template<typename NodeT>
@@ -654,10 +693,11 @@ typename AnalyticExpansion<NodeT>::AnalyticExpansionNodes AnalyticExpansion<Node
   std::vector<float> node_costs;
   node_costs.reserve(fractions.size());
 
-  // Check intermediary poses (non-goal, non-start)
+  // Check intermediary poses (non-goal, non-start). The curve is solved once for all samples.
+  AnalyticCurveSampler sampler(state_space, from(), to());
   for (size_t sample_index = 0; sample_index < fractions.size(); ++sample_index) {
     const float interp_fraction = fractions[sample_index];
-    state_space->interpolate(from(), to(), interp_fraction, s());
+    sampler.interpolate(interp_fraction, s());
     reals = s.reals();
     reals[2] -= gear_heading_offset;
 
