@@ -99,8 +99,8 @@ TEST(NodeThread, cancel_before_spin_starts_does_not_hang)
       auto thread = std::make_unique<nav2_util::NodeThread>(
         std::make_shared<GatedExecutor>(open), "node-thread-gated");
       std::thread opener([open]() {
-          std::this_thread::sleep_for(std::chrono::milliseconds(50));
-          open->store(true);
+        std::this_thread::sleep_for(std::chrono::milliseconds(50));
+        open->store(true);
         });
       thread.reset();
       opener.join();
