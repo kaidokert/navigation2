@@ -12,7 +12,9 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <chrono>
 #include <memory>
+#include <thread>
 #include "nav2_util/node_thread.hpp"
 #include "nav2_util/control_timing.hpp"
 
@@ -30,6 +32,7 @@ NodeThread::NodeThread(
       nameTimingThread(node_->get_name());
       executor_->add_node(node_);
       executor_->spin();
+      spin_returned_.store(true);
       executor_->remove_node(node_);
     });
 }
@@ -46,12 +49,19 @@ NodeThread::NodeThread(
     [this, name]() {
       nameTimingThread(name.c_str());
       executor_->spin();
+      spin_returned_.store(true);
     });
 }
 
 NodeThread::~NodeThread()
 {
+  // spin() sets its spinning flag when it starts, so a cancel() that lands before the thread
+  // reaches spin() is lost and spin() would never return. Cancel until spin() has returned.
   executor_->cancel();
+  while (!spin_returned_.load()) {
+    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    executor_->cancel();
+  }
   thread_->join();
 }
 

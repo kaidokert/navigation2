@@ -4,6 +4,9 @@ target_link_libraries(test_control_timing ${library_name} ${std_msgs_TARGETS})
 ament_add_gtest(test_execution_timer test_execution_timer.cpp)
 target_link_libraries(test_execution_timer ${library_name})
 
+ament_add_gtest(test_node_thread test_node_thread.cpp)
+target_link_libraries(test_node_thread ${library_name})
+
 ament_add_gtest(test_node_utils test_node_utils.cpp)
 target_link_libraries(test_node_utils ${library_name})
 

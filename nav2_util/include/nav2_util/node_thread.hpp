@@ -15,6 +15,7 @@
 #ifndef NAV2_UTIL__NODE_THREAD_HPP_
 #define NAV2_UTIL__NODE_THREAD_HPP_
 
+#include <atomic>
 #include <memory>
 #include <string>
 
@@ -65,6 +66,8 @@ protected:
   rclcpp::node_interfaces::NodeBaseInterface::SharedPtr node_;
   std::unique_ptr<std::thread> thread_;
   rclcpp::Executor::SharedPtr executor_;
+  // Set by the thread once spin() returns; the destructor cancels until then.
+  std::atomic<bool> spin_returned_{false};
 };
 
 }  // namespace nav2_util
