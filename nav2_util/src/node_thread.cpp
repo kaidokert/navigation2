@@ -57,10 +57,21 @@ NodeThread::~NodeThread()
 {
   // spin() sets its spinning flag when it starts, so a cancel() that lands before the thread
   // reaches spin() is lost and spin() would never return. Cancel until spin() has returned.
+  // spin() still cannot return while a callback blocks, or if this destructor runs on the
+  // executor's own thread; warn once instead of waiting silently.
   executor_->cancel();
+  const auto started = std::chrono::steady_clock::now();
+  bool warned = false;
   while (!spin_returned_.load()) {
     std::this_thread::sleep_for(std::chrono::milliseconds(1));
     executor_->cancel();
+    if (!warned && std::chrono::steady_clock::now() - started > std::chrono::seconds(1)) {
+      warned = true;
+      RCLCPP_WARN(
+        rclcpp::get_logger("nav2_util.node_thread"),
+        "NodeThread teardown: the executor has not stopped spinning after 1 s; still waiting "
+        "(a blocked callback, or teardown from the executor's own thread?)");
+    }
   }
   thread_->join();
 }
