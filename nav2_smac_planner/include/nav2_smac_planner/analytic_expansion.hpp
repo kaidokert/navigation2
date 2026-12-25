@@ -27,9 +27,45 @@
 #include "nav2_smac_planner/node_lattice.hpp"
 #include "nav2_smac_planner/types.hpp"
 #include "nav2_smac_planner/constants.hpp"
+#include "ompl/base/StateSpace.h"
+#include "ompl/base/spaces/DubinsStateSpace.h"
+#include "ompl/base/spaces/ReedsSheppStateSpace.h"
 
 namespace nav2_smac_planner
 {
+
+/**
+ * @class nav2_smac_planner::AnalyticCurveSampler
+ * @brief Samples one analytic curve between two fixed states. interpolate(t, state) writes
+ * exactly the state that state_space->interpolate(from, to, t, state) writes, but a Reeds-Shepp
+ * or Dubins curve is solved once per sampler instead of once per sample: OMPL's four-argument
+ * interpolate re-solves the curve on every call.
+ * For Reeds-Shepp and Dubins, endpoints (t <= 0, t >= 1) are copied as their four-argument call
+ * copies them; between them, OMPL's own cached overload interpolate(from, to, t, firstTime, path,
+ * state) solves the curve on its first call (its symmetric-Dubins choice included) and reuses it.
+ * Other state spaces use the four-argument call for every t. from and to must outlive the sampler
+ * and stay unchanged while it is used.
+ */
+class AnalyticCurveSampler
+{
+public:
+  AnalyticCurveSampler(
+    const ompl::base::StateSpacePtr & state_space,
+    const ompl::base::State * from,
+    const ompl::base::State * to);
+
+  void interpolate(double t, ompl::base::State * state);
+
+private:
+  ompl::base::StateSpacePtr state_space_;
+  const ompl::base::State * from_;
+  const ompl::base::State * to_;
+  const ompl::base::ReedsSheppStateSpace * reeds_shepp_space_;
+  const ompl::base::DubinsStateSpace * dubins_space_;
+  bool first_time_{true};
+  ompl::base::ReedsSheppStateSpace::ReedsSheppPath reeds_shepp_path_;
+  ompl::base::DubinsStateSpace::DubinsPath dubins_path_;
+};
 
 template<typename NodeT>
 class AnalyticExpansion

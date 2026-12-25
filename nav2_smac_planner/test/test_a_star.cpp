@@ -19,6 +19,7 @@
 #include <string>
 #include <utility>
 #include <vector>
+#include <array>
 #include <limits>
 #include <regex>
 #include <cstdlib>
@@ -1113,6 +1114,9 @@ TEST(AStarTest, timing_supports_stderr_sockets_without_blocking_or_sigpipe)
 
 #include "ompl/base/spaces/DubinsStateSpace.h"
 #include "ompl/base/spaces/ReedsSheppStateSpace.h"
+#include "ompl/base/spaces/SE2StateSpace.h"
+#include "ompl/base/ScopedState.h"
+#include "nav2_smac_planner/analytic_expansion.hpp"
 
 TEST(AStarTest, analytic_handoff_gear_seeding_and_single_gear_fallback)
 {
@@ -2365,4 +2369,59 @@ TEST(AStarTest, deferred_analytic_shot_fallback_and_lifetime)
 
   Node::destroyStaticAssets();
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
+// AnalyticCurveSampler (getAnalyticPath's sampling, #542) must write, bit for bit, the state that
+// OMPL's four-argument interpolate(from, to, t, state) writes: for Reeds-Shepp, for asymmetric and
+// symmetric Dubins (forward and reverse_only headings) and for a plain SE2 space; at the endpoints,
+// outside [0, 1] and at interior t, in any order. A sampler that solved a different curve (e.g.
+// dubins(from, to) without the symmetric choice) or reused a stale one would fail this.
+TEST(AStarTest, analytic_curve_sampler_matches_ompl_interpolate)
+{
+  const std::vector<std::pair<std::string, ompl::base::StateSpacePtr>> spaces = {
+    {"reeds_shepp_r6", std::make_shared<ompl::base::ReedsSheppStateSpace>(6.0)},
+    {"reeds_shepp_r28", std::make_shared<ompl::base::ReedsSheppStateSpace>(28.0)},
+    {"dubins_r6", std::make_shared<ompl::base::DubinsStateSpace>(6.0)},
+    {"dubins_r6_symmetric", std::make_shared<ompl::base::DubinsStateSpace>(6.0, true)},
+    {"se2", std::make_shared<ompl::base::SE2StateSpace>()}};
+  const double deg = M_PI / 180.0;
+  // (x, y, yaw) in grid cells. reverse_only candidates add pi to both headings.
+  const std::vector<std::array<double, 6>> pairs = {
+    {50.0, 50.0, 0.0, 50.0, 70.0, 0.0},                 // lateral shift: Reeds-Shepp cusps
+    {50.0, 50.0, 0.0, 38.0, 50.0, 0.0},                 // goal straight behind
+    {50.0, 50.0, M_PI, 38.0, 50.0, M_PI},               // same, reverse_only heading offset
+    {50.0, 50.0, 0.0, 50.0, 56.0, M_PI},                // turn-around
+    {10.0, 15.0, 355.0 * deg, 20.0, 15.0, 5.0 * deg},   // heading wrap
+    {0.3, 10.0, 135.0 * deg, 0.3, 15.0, 45.0 * deg},    // arc dipping below x = 0
+    {50.0, 50.0, 1.0, 50.2, 50.1, 1.05}};               // nearly the same state
+  std::vector<double> ts = {-0.5, 0.0, 1e-9, 1.0 - 1e-9, 1.0, 1.5};
+  for (int i = 0; i <= 97; ++i) {
+    ts.push_back(static_cast<double>(static_cast<float>(i) / 97.0f));  // getAnalyticPath's float t
+  }
+  std::vector<double> shuffled(ts.rbegin(), ts.rend());  // order must not matter
+  ts.insert(ts.end(), shuffled.begin(), shuffled.end());
+
+  for (const auto & named : spaces) {
+    const auto & space = named.second;
+    for (const auto & p : pairs) {
+      ompl::base::ScopedState<> from(space), to(space), expected(space), actual(space);
+      from[0] = p[0];
+      from[1] = p[1];
+      from[2] = p[2];
+      to[0] = p[3];
+      to[1] = p[4];
+      to[2] = p[5];
+      nav2_smac_planner::AnalyticCurveSampler sampler(space, from.get(), to.get());
+      for (const double t : ts) {
+        space->interpolate(from.get(), to.get(), t, expected.get());
+        sampler.interpolate(t, actual.get());
+        for (unsigned int k = 0; k < 3; ++k) {
+          // Exact equality: the same operation on the same inputs.
+          EXPECT_EQ(expected[k], actual[k])
+            << named.first << " from (" << p[0] << ", " << p[1] << ", " << p[2] << ") to ("
+            << p[3] << ", " << p[4] << ", " << p[5] << ") t " << t << " component " << k;
+        }
+      }
+    }
+  }
 }
