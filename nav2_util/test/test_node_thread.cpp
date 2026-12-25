@@ -9,6 +9,7 @@
 #include <memory>
 #include <string>
 #include <thread>
+#include <utility>
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
@@ -64,6 +65,53 @@ TEST(NodeThread, destroyed_immediately_after_construction_does_not_hang)
     std::_Exit(1);
   }
   teardowns.join();
+}
+
+// An executor whose spin() waits at a gate before it starts spinning, so the test controls the
+// order: the NodeThread destructor's first cancel() lands before spin() begins.
+class GatedExecutor : public rclcpp::executors::SingleThreadedExecutor
+{
+public:
+  explicit GatedExecutor(std::shared_ptr<std::atomic<bool>> open)
+  : open_(std::move(open)) {}
+
+  void spin() override
+  {
+    while (!open_->load()) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+    rclcpp::executors::SingleThreadedExecutor::spin();
+  }
+
+private:
+  std::shared_ptr<std::atomic<bool>> open_;
+};
+
+// Deterministic version of the race above: teardown starts (and cancels) while the thread is
+// held before spin(); the gate opens 50 ms later. A single cancel() is lost here every time.
+TEST(NodeThread, cancel_before_spin_starts_does_not_hang)
+{
+  auto done = std::make_shared<std::promise<void>>();
+  std::future<void> finished = done->get_future();
+  std::thread teardown(
+    [done]() {
+      auto open = std::make_shared<std::atomic<bool>>(false);
+      auto thread = std::make_unique<nav2_util::NodeThread>(
+        std::make_shared<GatedExecutor>(open), "node-thread-gated");
+      std::thread opener([open]() {
+          std::this_thread::sleep_for(std::chrono::milliseconds(50));
+          open->store(true);
+        });
+      thread.reset();
+      opener.join();
+      done->set_value();
+    });
+  if (finished.wait_for(std::chrono::seconds(10)) != std::future_status::ready) {
+    ADD_FAILURE() << "the NodeThread destructor hung: its cancel() before spin() was lost";
+    std::fflush(stdout);
+    std::_Exit(1);
+  }
+  teardown.join();
 }
 
 int main(int argc, char ** argv)

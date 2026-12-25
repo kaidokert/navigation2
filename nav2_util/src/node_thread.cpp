@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include <chrono>
+#include <future>
 #include <memory>
 #include <thread>
 #include "nav2_util/node_thread.hpp"
@@ -32,7 +33,6 @@ NodeThread::NodeThread(
       nameTimingThread(node_->get_name());
       executor_->add_node(node_);
       executor_->spin();
-      spin_returned_.store(true);
       executor_->remove_node(node_);
     });
 }
@@ -49,31 +49,37 @@ NodeThread::NodeThread(
     [this, name]() {
       nameTimingThread(name.c_str());
       executor_->spin();
-      spin_returned_.store(true);
     });
 }
 
 NodeThread::~NodeThread()
 {
   // spin() sets its spinning flag when it starts, so a cancel() that lands before the thread
-  // reaches spin() is lost and spin() would never return. Cancel until spin() has returned.
-  // spin() still cannot return while a callback blocks, or if this destructor runs on the
-  // executor's own thread; warn once instead of waiting silently.
+  // reaches spin() is lost and spin() would never return. Keep cancelling until the thread has
+  // ended. The join runs on a helper thread so this class gains no member (no ABI change for
+  // packages built against the old header). spin() still cannot return while a callback blocks;
+  // warn once instead of waiting silently.
+  if (std::this_thread::get_id() == thread_->get_id()) {
+    thread_->join();  // Throws, as before: a thread cannot join itself.
+  }
+  auto joined = std::async(
+    std::launch::async, [this]() {
+      thread_->join();
+    });
   executor_->cancel();
   const auto started = std::chrono::steady_clock::now();
   bool warned = false;
-  while (!spin_returned_.load()) {
-    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+  while (joined.wait_for(std::chrono::milliseconds(1)) != std::future_status::ready) {
     executor_->cancel();
     if (!warned && std::chrono::steady_clock::now() - started > std::chrono::seconds(1)) {
       warned = true;
       RCLCPP_WARN(
         rclcpp::get_logger("nav2_util.node_thread"),
         "NodeThread teardown: the executor has not stopped spinning after 1 s; still waiting "
-        "(a blocked callback, or teardown from the executor's own thread?)");
+        "(a blocked callback?)");
     }
   }
-  thread_->join();
+  joined.get();
 }
 
 }  // namespace nav2_util
