@@ -29,6 +29,7 @@
 
 #include "nav2_costmap_2d/costmap_2d.hpp"
 #include "nav2_core/planner_exceptions.hpp"
+#include "rclcpp/logger.hpp"
 
 #include "nav2_smac_planner/thirdparty/robin_hood.h"
 #include "nav2_smac_planner/analytic_expansion.hpp"
@@ -146,6 +147,14 @@ public:
     _lock_wait_ms = lock_wait_ms;
     _pre_search_ms = pre_search_ms;
   }
+
+  /**
+   * @brief Set the logger for the search's own log lines (the in-search hard planning
+   * ceiling's fatal line). Planners pass their node's logger so the line reaches /rosout;
+   * a logger from rclcpp::get_logger() that no node registered only reaches the console.
+   * @param logger Logger to use; defaults to rclcpp::get_logger("SmacPlannerHybrid")
+   */
+  void setLogger(const rclcpp::Logger & logger) {_logger = logger;}
 
   /**
    * @brief Get the best heuristic distance to the goal seen by the last search
@@ -325,6 +334,8 @@ protected:
   // createPath call in progress. createPath clears both when it returns or throws.
   double _lock_wait_ms{std::numeric_limits<double>::quiet_NaN()};
   double _pre_search_ms{std::numeric_limits<double>::quiet_NaN()};
+  // Logger for the in-search fatal line; the planners set their node's (setLogger).
+  rclcpp::Logger _logger{rclcpp::get_logger("SmacPlannerHybrid")};
 };
 
 }  // namespace nav2_smac_planner

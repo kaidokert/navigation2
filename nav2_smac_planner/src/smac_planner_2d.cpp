@@ -119,6 +119,7 @@ void SmacPlanner2D::configure(
 
   // Initialize A* template
   _a_star = std::make_unique<AStarAlgorithm<Node2D>>(_motion_model, _search_info);
+  _a_star->setLogger(_logger);
   _a_star->initialize(
     _allow_unknown,
     _max_iterations,
@@ -415,6 +416,7 @@ SmacPlanner2D::dynamicParametersCallback(std::vector<rclcpp::Parameter> paramete
     // Re-Initialize A* template
     if (reinit_a_star) {
       _a_star = std::make_unique<AStarAlgorithm<Node2D>>(_motion_model, _search_info);
+      _a_star->setLogger(_logger);
       _a_star->initialize(
         _allow_unknown,
         _max_iterations,
