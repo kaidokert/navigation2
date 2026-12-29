@@ -280,6 +280,7 @@ void SmacPlannerHybrid::configure(
 
   // Initialize A* template
   _a_star = std::make_unique<AStarAlgorithm<NodeHybrid>>(_motion_model, _search_info);
+  _a_star->setLogger(_logger);
   _a_star->initialize(
     _allow_unknown,
     _max_iterations,
@@ -1064,6 +1065,7 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
     // Re-Initialize A* template into a local instance before publishing.
     if (reinit_a_star) {
       auto new_a_star = std::make_unique<AStarAlgorithm<NodeHybrid>>(_motion_model, _search_info);
+      new_a_star->setLogger(_logger);
       new_a_star->initialize(
         _allow_unknown,
         _max_iterations,

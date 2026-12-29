@@ -191,6 +191,7 @@ void SmacPlannerLattice::configure(
 
   // Initialize A* template
   _a_star = std::make_unique<AStarAlgorithm<NodeLattice>>(_motion_model, _search_info);
+  _a_star->setLogger(_logger);
   _a_star->initialize(
     _allow_unknown,
     _max_iterations,
@@ -640,6 +641,7 @@ SmacPlannerLattice::dynamicParametersCallback(std::vector<rclcpp::Parameter> par
     // Re-Initialize A* template
     if (reinit_a_star) {
       _a_star = std::make_unique<AStarAlgorithm<NodeLattice>>(_motion_model, _search_info);
+      _a_star->setLogger(_logger);
       _a_star->initialize(
         _allow_unknown,
         _max_iterations,

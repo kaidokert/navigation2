@@ -627,7 +627,7 @@ bool AStarAlgorithm<NodeT>::createPath(
       {
         const double search_ms = planning_duration.count() * 1000.0;
         RCLCPP_FATAL(
-          rclcpp::get_logger("SmacPlannerHybrid"),
+          _logger,
           "CRITICAL TIMING FAILURE: SmacPlannerHybrid exceeded hard planning time ceiling of "
           "%.1f ms (took %.1f ms)! Costmap lock wait: %s, Pre-search setup: %s, "
           "Search: %.1f ms, Total: %s, Iterations: %i, Best heuristic dist: %s, "

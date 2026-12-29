@@ -13,6 +13,7 @@
 // limitations under the License. Reserved.
 
 #include <math.h>
+#include <cstdio>
 
 #include <memory>
 #include <string>
@@ -29,6 +30,7 @@
 #include "nav2_smac_planner/smac_planner_hybrid.hpp"
 #include "nav2_util/lifecycle_node.hpp"
 #include "rclcpp/rclcpp.hpp"
+#include "fail_stop_logger.hpp"
 
 class RclCppFixture
 {
@@ -149,4 +151,51 @@ TEST(SmacTest, test_smac_2d_reconfigure) {
   rclcpp::spin_until_future_complete(
     node2D->get_node_base_interface(),
     results);
+}
+
+// Plans on a 200 ms ceiling with a cancel check that outlasts it, so the search's own
+// fail-stop line fires (a_star.cpp). With rebuild_search the planner is configured with a
+// 5 s ceiling and a parameter change to 200 ms rebuilds its A* instance: the abort then
+// shows the rebuilt search is the one that ran.
+void smac2dInSearchFailStop(bool rebuild_search)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("Smac2DFailStopLogger");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>("global_costmap");
+  costmap_ros->on_configure(rclcpp_lifecycle::State());
+  costmap_ros->getCostmap()->resizeMap(100, 100, 0.05, 0.0, 0.0);
+  node->declare_parameter("test.downsample_costmap", false);
+  node->declare_parameter("test.max_planning_time", rebuild_search ? 5.0 : 0.2);
+
+  auto planner = std::make_unique<nav2_smac_planner::SmacPlanner2D>();
+  planner->configure(node, "test", nullptr, costmap_ros);
+  planner->activate();
+  if (rebuild_search) {
+    node->set_parameter(rclcpp::Parameter("test.max_planning_time", 0.2));
+  }
+
+  geometry_msgs::msg::PoseStamped start, goal;
+  start.header.frame_id = "map";
+  start.pose.position.x = 0.5;
+  start.pose.position.y = 0.5;
+  start.pose.orientation.w = 1.0;
+  goal = start;
+  goal.pose.position.x = 1.0;
+  goal.pose.position.y = 1.0;
+
+  fail_stop_logger::recordFatalLoggers();
+  try {
+    planner->createPlan(start, goal, fail_stop_logger::slowCancelCheck);   // aborts
+  } catch (const std::exception & ex) {
+    std::fprintf(stderr, "createPlan threw instead of aborting: %s\n", ex.what());
+  }
+}
+
+// The in-search fail-stop line goes through the planner node's logger, which rcl publishes
+// to /rosout. Both A* instances the planner makes carry it.
+TEST(SmacTest, in_search_fail_stop_line_goes_through_the_node_logger)
+{
+  GTEST_FLAG_SET(death_test_style, "threadsafe");
+  const std::string line = fail_stop_logger::inSearchLineUnder("Smac2DFailStopLogger");
+  ASSERT_DEATH(smac2dInSearchFailStop(false), testing::ContainsRegex(line));
+  ASSERT_DEATH(smac2dInSearchFailStop(true), testing::ContainsRegex(line));
 }
