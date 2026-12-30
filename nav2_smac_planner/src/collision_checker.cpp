@@ -272,11 +272,17 @@ bool GridCollisionChecker::outsideRange(const unsigned int & max, const float & 
 namespace
 {
 
-// One-dimensional squared Euclidean distance transform of a sampled function
-// (Felzenszwalb and Huttenlocher, "Distance Transforms of Sampled Functions", 2012).
+// One-dimensional squared distance transform to cell edges, after Felzenszwalb and
+// Huttenlocher ("Distance Transforms of Sampled Functions", 2012).
+// d[p] = min over q of f[q] + h(p - q), with h(0) = 0 and h(t) = (|t| - 1/2)^2 otherwise: the
+// squared distance, along one axis, from the centre of cell p to the near edge of cell q.
+// Since (|t| + 1/2)^2 >= (|t| - 1/2)^2, this is min(f[p], E(p - 1/2), E(p + 1/2)), where E is
+// the lower envelope of the parabolas f[q] + (x - q)^2. h(dx) + h(dy) is the squared distance
+// from a cell centre to a whole cell (a square), so the two passes give the exact distance to
+// the nearest obstacle cell's edge.
 // f: input, d: output, both of n values spaced one unit apart; v and z are scratch space of
 // n and n + 1 values.
-void squaredDistanceTransform1D(
+void squaredEdgeDistanceTransform1D(
   const double * f, double * d, const int n, std::vector<int> & v, std::vector<double> & z)
 {
   int k = 0;
@@ -296,13 +302,23 @@ void squaredDistanceTransform1D(
     z[k] = s;
     z[k + 1] = std::numeric_limits<double>::infinity();
   }
-  k = 0;
+  // Evaluate the envelope at q - 1/2 and at q + 1/2; both query sequences increase
+  int lower = 0;
+  int upper = 0;
   for (int q = 0; q < n; q++) {
-    while (z[k + 1] < q) {
-      k++;
+    const double below = static_cast<double>(q) - 0.5;
+    const double above = static_cast<double>(q) + 0.5;
+    while (z[lower + 1] < below) {
+      lower++;
     }
-    const double offset = static_cast<double>(q - v[k]);
-    d[q] = offset * offset + f[v[k]];
+    while (z[upper + 1] < above) {
+      upper++;
+    }
+    const double off_below = below - static_cast<double>(v[lower]);
+    const double off_above = above - static_cast<double>(v[upper]);
+    d[q] = std::min(
+      f[q], std::min(
+        off_below * off_below + f[v[lower]], off_above * off_above + f[v[upper]]));
   }
 }
 
@@ -374,6 +390,7 @@ void GridCollisionChecker::rebuildClearanceField(const bool traverse_unknown)
   clearance_field_origin_y_ = costmap_->getOriginY();
   clearance_field_resolution_ = costmap_->getResolution();
   clearance_field_unknown_is_obstacle_ = !traverse_unknown;
+  clearance_field_costmap_ = costmap_;
   clearance_field_valid_ = true;
   clearance_field_builds_++;
 
@@ -395,7 +412,8 @@ void GridCollisionChecker::rebuildClearanceField(const bool traverse_unknown)
     return;
   }
 
-  // Exact squared distance between cell centres, in cells: along y, then along x
+  // Exact squared distance from each cell centre to the nearest obstacle cell's edge (the
+  // nearest point of that cell's square), in cells: along y, then along x
   const unsigned int longest = std::max(size_x, size_y);
   std::vector<double> f(longest), d(longest), z(longest + 1);
   std::vector<int> v(longest);
@@ -403,7 +421,7 @@ void GridCollisionChecker::rebuildClearanceField(const bool traverse_unknown)
     for (unsigned int y = 0; y != size_y; y++) {
       f[y] = squared[static_cast<size_t>(y) * size_x + x];
     }
-    squaredDistanceTransform1D(f.data(), d.data(), static_cast<int>(size_y), v, z);
+    squaredEdgeDistanceTransform1D(f.data(), d.data(), static_cast<int>(size_y), v, z);
     for (unsigned int y = 0; y != size_y; y++) {
       squared[static_cast<size_t>(y) * size_x + x] = d[y];
     }
@@ -412,7 +430,7 @@ void GridCollisionChecker::rebuildClearanceField(const bool traverse_unknown)
   const double resolution = clearance_field_resolution_;
   for (unsigned int y = 0; y != size_y; y++) {
     double * row = squared.data() + static_cast<size_t>(y) * size_x;
-    squaredDistanceTransform1D(row, d.data(), static_cast<int>(size_x), v, z);
+    squaredEdgeDistanceTransform1D(row, d.data(), static_cast<int>(size_x), v, z);
     for (unsigned int x = 0; x != size_x; x++) {
       clearance_field_[static_cast<size_t>(y) * size_x + x] =
         static_cast<float>(std::sqrt(d[x]) * resolution);
@@ -467,7 +485,9 @@ void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unk
     circumscribed + cutoff + std::sqrt(2.0) * costmap_->getResolution());
 
   // The costmap has no update stamp: compare the cells and the grid with the copy the field
-  // was built from, and rebuild on any difference
+  // was built from, and rebuild on any difference. Also rebuild when the unknown rule changes
+  // (allow_unknown) and when the searched costmap is another object (setCostmap(), e.g. a
+  // re-created downsampler), even with equal contents.
   const unsigned int size_x = costmap_->getSizeInCellsX();
   const unsigned int size_y = costmap_->getSizeInCellsY();
   const size_t cells = static_cast<size_t>(size_x) * size_y;
@@ -477,6 +497,7 @@ void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unk
     clearance_field_origin_y_ == costmap_->getOriginY() &&
     clearance_field_resolution_ == costmap_->getResolution() &&
     clearance_field_unknown_is_obstacle_ == !traverse_unknown &&
+    clearance_field_costmap_ == costmap_ &&
     clearance_field_source_.size() == cells &&
     (cells == 0 || std::memcmp(clearance_field_source_.data(), costmap_->getCharMap(), cells) == 0);
   if (!same) {

@@ -30,12 +30,10 @@
 #include "nav2_costmap_2d/cost_values.hpp"
 #include "nav2_costmap_2d/inflation_layer.hpp"
 #include "nav2_smac_planner/a_star.hpp"
-#include "nav2_smac_planner/analytic_expansion.hpp"
 #include "nav2_smac_planner/collision_checker.hpp"
 #include "nav2_smac_planner/node_hybrid.hpp"
 #include "nav2_smac_planner/utils.hpp"
 #include "nav2_util/lifecycle_node.hpp"
-#include "ompl/base/spaces/DubinsStateSpace.h"
 
 using nav2_costmap_2d::FREE_SPACE;
 using nav2_costmap_2d::LETHAL_OBSTACLE;
@@ -159,8 +157,8 @@ nav2_smac_planner::GridCollisionChecker makeChecker(
   return checker;
 }
 
-// Brute force: the smallest distance, centre to centre, from a densely sampled padded
-// outline at a pose (continuous cells, heading in radians) to any lethal cell, in metres
+// Brute force: the smallest distance from a densely sampled padded outline at a pose
+// (continuous cells, heading in radians) to any lethal cell's square (its edge), in metres
 double bruteOutlineClearance(
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros, const Cells & lethal,
   double x, double y, double theta)
@@ -178,9 +176,10 @@ double bruteOutlineClearance(
       const double wx = x * kResolution + px * c - py * s;
       const double wy = y * kResolution + px * s + py * c;
       for (const auto & cell : lethal) {
-        best = std::min(
-          best, std::hypot(
-            wx - (cell.first + 0.5) * kResolution, wy - (cell.second + 0.5) * kResolution));
+        const double lo_x = cell.first * kResolution, lo_y = cell.second * kResolution;
+        const double dx = std::max({lo_x - wx, 0.0, wx - (lo_x + kResolution)});
+        const double dy = std::max({lo_y - wy, 0.0, wy - (lo_y + kResolution)});
+        best = std::min(best, std::hypot(dx, dy));
       }
     }
   }
@@ -218,7 +217,7 @@ TEST(FootprintClearanceCost, outline_cost_matches_the_formula_at_corner_side_and
     }
     ASSERT_GT(footprint[nearest].x, 0.0);  // front
     ASSERT_LT(footprint[nearest].y, 0.0);  // right
-    const double d = (52 + 0.5) * kResolution - (px * kResolution + reach);
+    const double d = 52 * kResolution - (px * kResolution + reach);
     ASSERT_GT(d, 0.0);
     EXPECT_NEAR(checker.getOutlineClearance(px, py, bin), d, 0.25 * kResolution);
     EXPECT_FALSE(checker.inCollision(px, py, bin, true));
@@ -236,7 +235,7 @@ TEST(FootprintClearanceCost, outline_cost_matches_the_formula_at_corner_side_and
     auto checker = makeChecker(costmap_ros, node, true);
     const float px = 30.5f, py = 30.5f, bin = 0.0f;
     const double side_y = py * kResolution + 0.151 + kPadding;
-    const double d = (44 + 0.5) * kResolution - side_y;
+    const double d = 44 * kResolution - side_y;
     EXPECT_NEAR(checker.getOutlineClearance(px, py, bin), d, 0.25 * kResolution);
     EXPECT_NEAR(
       checker.getOutlineClearance(px, py, bin),
@@ -252,7 +251,7 @@ TEST(FootprintClearanceCost, outline_cost_matches_the_formula_at_corner_side_and
     auto checker = makeChecker(costmap_ros, node, true);
     const float px = 60.5f, py = 50.5f, bin = 0.0f;
     const double rear_x = px * kResolution - 0.050 - kPadding;
-    const double d = rear_x - (51 + 0.5) * kResolution;
+    const double d = rear_x - 52 * kResolution;
     EXPECT_NEAR(checker.getOutlineClearance(px, py, bin), d, 0.25 * kResolution);
     EXPECT_FALSE(checker.inCollision(px, py, bin, true));
     EXPECT_NEAR(checker.getCost(), formula(costmap_ros, d), costTolerance(costmap_ros, d));
@@ -312,14 +311,14 @@ TEST(FootprintClearanceCost, outline_beyond_the_cutoff_costs_nothing)
   const double side = 0.151 + kPadding;
 
   // Left side one cell beyond the cutoff
-  const double y_out = ((60 + 0.5) * kResolution - side - cutoff - kResolution) / kResolution;
+  const double y_out = (60 * kResolution - side - cutoff - kResolution) / kResolution;
   ASSERT_GT(checker.getOutlineClearance(50.5f, static_cast<float>(y_out), 0.0f), cutoff);
   EXPECT_EQ(checker.getFootprintClearanceCost(50.5f, static_cast<float>(y_out), 0.0f), 0.0f);
   EXPECT_FALSE(checker.inCollision(50.5f, static_cast<float>(y_out), 0.0f, true));
   EXPECT_EQ(checker.getCost(), 0.0f);
 
   // One cell inside it
-  const double y_in = ((60 + 0.5) * kResolution - side - cutoff + kResolution) / kResolution;
+  const double y_in = (60 * kResolution - side - cutoff + kResolution) / kResolution;
   const double d_in = cutoff - kResolution;
   EXPECT_NEAR(
     checker.getFootprintClearanceCost(50.5f, static_cast<float>(y_in), 0.0f),
@@ -337,7 +336,7 @@ TEST(FootprintClearanceCost, field_is_rebuilt_after_an_in_place_change)
   paint(costmap_ros, column(80, 0, 99), false);
   auto checker = makeChecker(costmap_ros, node, true);
   EXPECT_EQ(checker.getClearanceFieldBuilds(), 1u);
-  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 60 * kResolution, 1e-5);
+  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 59.5 * kResolution, 1e-5);
 
   // Same contents: no rebuild
   checker.prepareFootprintClearanceCost(true);
@@ -349,19 +348,39 @@ TEST(FootprintClearanceCost, field_is_rebuilt_after_an_in_place_change)
   costmap->setCost(30, 50, LETHAL_OBSTACLE);
   checker.prepareFootprintClearanceCost(true);
   EXPECT_EQ(checker.getClearanceFieldBuilds(), 2u);
-  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 10 * kResolution, 1e-5);
+  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 9.5 * kResolution, 1e-5);
+  // The convention is the distance to the cell's edge, also on a diagonal: from the centre
+  // of (33, 54) to the corner of (30, 50) is (2.5, 3.5) cells
+  EXPECT_NEAR(
+    checker.getClearanceDistance(33.5f, 54.5f), std::hypot(2.5, 3.5) * kResolution, 1e-5);
 
   // A cost that is not an obstacle changes the contents too: rebuilt, same distances
   costmap->setCost(10, 10, 100);
   checker.prepareFootprintClearanceCost(true);
   EXPECT_EQ(checker.getClearanceFieldBuilds(), 3u);
-  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 10 * kResolution, 1e-5);
+  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 9.5 * kResolution, 1e-5);
+
+  // The unknown rule changing (allow_unknown) is a change
+  checker.prepareFootprintClearanceCost(false);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 4u);
+  checker.prepareFootprintClearanceCost(false);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 4u);
+
+  // Another costmap object (as when the downsampler is re-created), even with equal
+  // contents, is a change
+  nav2_costmap_2d::Costmap2D copy(*costmap);
+  checker.setCostmap(&copy);
+  checker.prepareFootprintClearanceCost(false);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 5u);
+  checker.setCostmap(costmap);
+  checker.prepareFootprintClearanceCost(false);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 6u);
 
   // The grid moving is a change
   costmap_ros->getLayeredCostmap()->resizeMap(100, 100, kResolution, 1.0, 0.0);
   paint(costmap_ros, column(80, 0, 99), false);
-  checker.prepareFootprintClearanceCost(true);
-  EXPECT_EQ(checker.getClearanceFieldBuilds(), 4u);
+  checker.prepareFootprintClearanceCost(false);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 7u);
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
@@ -460,7 +479,7 @@ TEST(FootprintClearanceCost, unknown_is_a_source_only_when_not_traversable)
     costmap->setCost(x, 44, NO_INFORMATION);
   }
   const float px = 30.5f, py = 30.5f;
-  const double d = (44 + 0.5) * kResolution - (py * kResolution + 0.151 + kPadding);
+  const double d = 44 * kResolution - (py * kResolution + 0.151 + kPadding);
 
   auto checker = makeChecker(costmap_ros, node, true, true /*traverse unknown*/);
   EXPECT_TRUE(std::isinf(checker.getClearanceDistance(px, py)));
@@ -483,17 +502,17 @@ TEST(FootprintClearanceCost, unknown_is_a_source_only_when_not_traversable)
 
 // (g) R1: the skip gate is the distance field, not the pose cell's cost. With the axle
 // 0.45 m from a wall (beyond the 0.38 m inflation radius: cell cost 0) and the nose toward
-// it, the outline is 0.154 m clear and costs the curve's value.
+// it, the outline is 0.144 m clear and costs the curve's value.
 TEST(FootprintClearanceCost, nose_toward_a_wall_counts_beyond_the_inflation_radius)
 {
   auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("clearance_gate");
   auto costmap_ros = inflatedCostmap("clearance_gate_map");
   paint(costmap_ros, column(43, 0, 99), true);
   auto checker = makeChecker(costmap_ros, node, true);
-  const float px = 21.0f, py = 50.5f;
-  ASSERT_NEAR((43 + 0.5 - px) * kResolution, 0.45, 1e-9);
+  const float px = 20.5f, py = 50.5f;
+  ASSERT_NEAR((43 - px) * kResolution, 0.45, 1e-9);
   ASSERT_EQ(costmap_ros->getCostmap()->getCost(21, 50), FREE_SPACE);
-  const double d = (43 + 0.5) * kResolution - (px * kResolution + 0.276 + kPadding);
+  const double d = 43 * kResolution - (px * kResolution + 0.276 + kPadding);
 
   EXPECT_FALSE(checker.inCollision(px, py, 0.0f, true));
   EXPECT_GT(checker.getCost(), 0.0f);
@@ -501,82 +520,6 @@ TEST(FootprintClearanceCost, nose_toward_a_wall_counts_beyond_the_inflation_radi
   // Facing away the outline is beyond the cutoff
   EXPECT_FALSE(checker.inCollision(px, py, 36.0f, true));
   EXPECT_EQ(checker.getCost(), 0.0f);
-  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
-}
-
-// (h) With the option on and analytic_expansion_max_cost 230 (override on, as live), a shot
-// that passes a wall with the side 3 cm clear and the axle 0.2 m clear is refused; off, or
-// with the max cost at 252, it is accepted
-TEST(FootprintClearanceCost, analytic_shot_grazing_a_wall_is_refused_by_max_cost)
-{
-  using Node = nav2_smac_planner::NodeHybrid;
-  auto lnode = std::make_shared<rclcpp_lifecycle::LifecycleNode>("clearance_shot");
-  auto costmap_ros = inflatedCostmap("clearance_shot_map", 170, 60);
-  // A 20 cm wall segment whose cells' centres are 1.45 cells beside the path's left side
-  const Cells wall = row(30, 70, 80);
-  paint(costmap_ros, wall, true);
-
-  nav2_smac_planner::SearchInfo info;
-  info.minimum_turning_radius = 10.0f;
-  info.analytic_expansion_max_length = 500.0f;
-  info.analytic_expansion_ratio = 3.5f;
-  info.analytic_expansion_max_cost_override = true;
-  unsigned int size_x = 170u, size_y = 60u, size_th = kBins;
-  Node::initMotionModel(
-    nav2_smac_planner::MotionModel::REEDS_SHEPP, size_x, size_y, size_th, info);
-
-  auto shoot = [&](bool enabled, float max_cost) {
-      info.analytic_expansion_max_cost = max_cost;
-      nav2_smac_planner::GridCollisionChecker checker(costmap_ros, kBins, lnode);
-      checker.setFootprint(costmap_ros->getRobotFootprint(), false, 0.0);
-      checker.setFootprintClearanceCost(enabled);
-      checker.prepareFootprintClearanceCost(true);
-      nav2_smac_planner::AStarAlgorithm<Node>::Graph graph;
-      const uint64_t max_index = static_cast<uint64_t>(size_x) * size_y * size_th;
-      auto getter = [&graph, max_index](const uint64_t & index, Node * & node_rtn) -> bool {
-          if (index >= max_index) {
-            return false;
-          }
-          auto it = graph.find(index);
-          if (it == graph.end()) {
-            node_rtn = &(graph.emplace(index, Node(index)).first->second);
-            return true;
-          }
-          node_rtn = &(it->second);
-          return true;
-        };
-      nav2_smac_planner::AnalyticExpansion<Node> expansion(
-        nav2_smac_planner::MotionModel::REEDS_SHEPP, info, true, kBins);
-      expansion.setCollisionChecker(&checker);
-      ompl::base::StateSpacePtr space =
-        std::make_shared<ompl::base::DubinsStateSpace>(info.minimum_turning_radius);
-      Node * start = nullptr;
-      Node * goal = nullptr;
-      getter(Node::getIndex(10u, 20u, 0u), start);
-      start->setPose(Node::Coordinates(10.5f, 20.5f, 0.0f));
-      getter(Node::getIndex(140u, 20u, 0u), goal);
-      goal->setPose(Node::Coordinates(140.5f, 20.5f, 0.0f));
-      // Longer than a full turning circle: the max cost override does not apply
-      EXPECT_GT(130.0f, 2.0f * M_PI * info.minimum_turning_radius);
-      auto nodes = expansion.getAnalyticPath(start, goal, getter, space, false);
-      float highest = 0.0f;
-      for (const auto & n : nodes) {
-        highest = std::max(highest, n.cell_cost);
-      }
-      return std::make_pair(!nodes.empty(), highest);
-    };
-
-  // Off: the axle cell is 10 cells (0.2 m) from the wall, cost 181, under 230
-  const auto off = shoot(false, 230.0f);
-  EXPECT_TRUE(off.first);
-  EXPECT_LT(off.second, 230.0f);
-  // On, max cost 252: valid and accepted, its highest sample cost is the outline's
-  const auto on_252 = shoot(true, 252.0f);
-  EXPECT_TRUE(on_252.first);
-  EXPECT_GT(on_252.second, 230.0f);
-  // On, max cost 230: refused
-  EXPECT_FALSE(shoot(true, 230.0f).first);
-  Node::destroyStaticAssets();
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 

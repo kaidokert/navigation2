@@ -169,8 +169,11 @@ public:
   float getFootprintClearanceCost(const float & x, const float & y, const float & angle_bin);
 
   /**
-   * @brief The distance field read bilinearly at a point, in metres: the distance to the
-   * nearest obstacle cell centre, centre to centre as the inflation layer measures it.
+   * @brief The distance field read bilinearly at a point, in metres.
+   * Distance convention: the field holds, at each cell centre, the exact Euclidean distance
+   * to the nearest obstacle cell's edge (the nearest point of that cell's square), so an
+   * obstacle cell reads 0 and its side neighbours half a cell. (The inflation layer measures
+   * centre to centre instead; on a straight wall the two differ by half a cell.)
    * Points off the map read +infinity (free).
    * @param x X coordinate, continuous cells
    * @param y Y coordinate, continuous cells
@@ -238,7 +241,8 @@ protected:
   float clearance_k_{0.0f};
   float clearance_cutoff_m_{0.0f};
   float clearance_gate_m_{0.0f};
-  // Distance field in metres, one value per cell centre; empty when the map has no obstacle
+  // Distance field in metres, one value per cell centre: distance to the nearest obstacle
+  // cell's edge (see getClearanceDistance()); empty when the map has no obstacle
   std::vector<float> clearance_field_;
   bool clearance_field_valid_{false};
   // What the field was built from: an exact copy of the cells and the grid geometry
@@ -249,6 +253,7 @@ protected:
   double clearance_field_origin_y_{0.0};
   double clearance_field_resolution_{0.0};
   bool clearance_field_unknown_is_obstacle_{false};
+  const nav2_costmap_2d::Costmap2D * clearance_field_costmap_{nullptr};
   unsigned int clearance_field_builds_{0};
   // Outline sample offsets per heading bin, in cells, and what they were built from
   std::vector<std::vector<std::pair<float, float>>> outline_offsets_;
