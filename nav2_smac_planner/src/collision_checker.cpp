@@ -521,7 +521,8 @@ void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unk
   if (same) {
     const unsigned char * char_map = costmap_->getCharMap();
     for (size_t i = 0; i != cells; i++) {
-      if (clearance_field_mask_[i] != (isClearanceObstacle(char_map[i], traverse_unknown) ? 1 : 0)) {
+      const unsigned char obstacle = isClearanceObstacle(char_map[i], traverse_unknown) ? 1 : 0;
+      if (clearance_field_mask_[i] != obstacle) {
         same = false;
         break;
       }

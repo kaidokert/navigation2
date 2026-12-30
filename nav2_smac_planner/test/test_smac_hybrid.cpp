@@ -295,9 +295,9 @@ ClearanceRun planPastBlock(const std::string & name, bool downsample, bool unkno
 TEST(SmacTest, footprint_clearance_cost_changes_the_plan_through_create_plan)
 {
   for (const auto & c : std::vector<std::tuple<std::string, bool, bool>>{
-      {"clearance_full", false, false},
-      {"clearance_downsampled", true, false},
-      {"clearance_unknown", false, true}})
+    {"clearance_full", false, false},
+    {"clearance_downsampled", true, false},
+    {"clearance_unknown", false, true}})
   {
     const auto run = planPastBlock(std::get<0>(c), std::get<1>(c), std::get<2>(c));
     EXPECT_TRUE(run.differ) << std::get<0>(c);
