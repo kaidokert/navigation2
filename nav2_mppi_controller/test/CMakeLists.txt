@@ -33,6 +33,9 @@ foreach(name IN LISTS TEST_NAMES)
 
 endforeach()
 
+target_compile_definitions(control_timing_benchmark PRIVATE
+  MPPI_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+
 # This is a special case requiring linking against the critics library
 target_link_libraries(critic_manager_test mppi_critics)
 ament_add_gtest(critics_tests critics_tests.cpp)
@@ -49,6 +52,14 @@ target_link_libraries(trace_tests mppi_controller mppi_critics)
 ament_add_gtest(collision_critic_tests collision_critic_tests.cpp)
 ament_target_dependencies(collision_critic_tests ${dependencies_pkgs})
 target_link_libraries(collision_critic_tests mppi_controller mppi_critics)
+target_compile_definitions(collision_critic_tests PRIVATE
+  MPPI_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
+
+ament_add_gtest(clearance_field_tests clearance_field_tests.cpp TIMEOUT 300)
+ament_target_dependencies(clearance_field_tests ${dependencies_pkgs})
+target_link_libraries(clearance_field_tests mppi_critics)
+target_compile_definitions(clearance_field_tests PRIVATE
+  MPPI_TEST_FIXTURE_DIR="${CMAKE_CURRENT_SOURCE_DIR}/fixtures")
 
 find_package(nav2_controller REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)

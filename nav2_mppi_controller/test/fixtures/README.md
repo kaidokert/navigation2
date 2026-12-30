@@ -82,3 +82,17 @@ the returned post-handoff reference and final pruning state are asserted.
 Prescribed poses keep this a decision test: it does not predict a physical endpoint.
 Characterization exercises can remain green while tracking remains poor. Closed-loop
 qualification and any controller-default change require separate evidence.
+
+# Recorded robot local costmaps
+
+`mppi_se_corner_costmap.txt` and `mppi_gate_costmap.txt` are two robot local costmaps (150 x 150
+at 0.02 m, track_unknown_space false) taken from `/controller_server/mppi_rejections` dumps of the
+2026-12-29 office night, the dumps closest to the SE corner stall spot (2.47, -2.05) and the gate
+(2.83, -1.63). Each `#` header names the source bag, log time and trigger. Used by
+`clearance_field_tests` (lookup against brute force) and `control_timing_benchmark`.
+
+Format, whitespace separated after the `#` lines: `size_x size_y`, `resolution origin_x origin_y`,
+`pose_x pose_y pose_yaw`, `goal_x goal_y goal_yaw`, `n` and the `n` padded footprint vertices
+(robot frame), `n` and `n` plan poses `x y yaw` (the transformed plan given to the optimizer),
+then `size_y` rows (y = 0 first), each `size_x` costs as two-digit hex. Loader:
+`test/utils/costmap_fixture.hpp`.
