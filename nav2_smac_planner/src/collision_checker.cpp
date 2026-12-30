@@ -14,8 +14,15 @@
 
 #include "nav2_smac_planner/collision_checker.hpp"
 
+#include <algorithm>
 #include <cmath>
+#include <cstring>
 #include <limits>
+#include <utility>
+#include <vector>
+
+#include "nav2_costmap_2d/cost_values.hpp"
+#include "nav2_costmap_2d/inflation_layer.hpp"
 
 namespace nav2_smac_planner
 {
@@ -109,7 +116,33 @@ void GridCollisionChecker::setFootprint(
   unoriented_footprint_ = footprint;
 }
 
+int GridCollisionChecker::nearestBin(const float & angle_bin, const int num_bins)
+{
+  // Wrap before rounding, in floating point: any finite heading lands in [0, num_bins), and
+  // the two names of one heading (-0.5 and num_bins - 0.5) round to the same bin.
+  double wrapped = std::fmod(static_cast<double>(angle_bin), static_cast<double>(num_bins));
+  if (wrapped < 0.0) {
+    wrapped += static_cast<double>(num_bins);
+  }
+  return static_cast<int>(std::floor(wrapped + 0.5)) % num_bins;
+}
+
 bool GridCollisionChecker::inCollision(
+  const float & x,
+  const float & y,
+  const float & angle_bin,
+  const bool & traverse_unknown)
+{
+  const bool collision = poseInCollision(x, y, angle_bin, traverse_unknown);
+  // Validity is the test above alone. The outline clearance cost (default off) only raises
+  // the cost of a valid pose: the node cost is max(pose cell cost, outline cost).
+  if (!collision && footprintClearanceCostActive() && !std::isnan(center_cost_)) {
+    center_cost_ = std::max(center_cost_, getFootprintClearanceCost(x, y, angle_bin));
+  }
+  return collision;
+}
+
+bool GridCollisionChecker::poseInCollision(
   const float & x,
   const float & y,
   const float & angle_bin,
@@ -181,13 +214,7 @@ bool GridCollisionChecker::inCollision(
       // No footprint was set: there is nothing to place. The pose's own cell was checked above.
       return false;
     }
-    // Wrap before rounding, in floating point: any finite heading lands in [0, num_bins), and
-    // the two names of one heading (-0.5 and num_bins - 0.5) round to the same bin.
-    double wrapped = std::fmod(static_cast<double>(angle_bin), static_cast<double>(num_bins));
-    if (wrapped < 0.0) {
-      wrapped += static_cast<double>(num_bins);
-    }
-    const int bin = static_cast<int>(std::floor(wrapped + 0.5)) % num_bins;
+    const int bin = nearestBin(angle_bin, num_bins);
     const nav2_costmap_2d::Footprint & oriented_footprint = oriented_footprints_[bin];
     nav2_costmap_2d::Footprint current_footprint;
     current_footprint.reserve(oriented_footprint.size());
@@ -240,6 +267,290 @@ bool GridCollisionChecker::outsideRange(const unsigned int & max, const float & 
   // Continuous cell coordinates: cell i covers [i, i + 1), so the map covers [0, max), as in
   // Costmap2D::worldToMapContinuous()
   return !std::isfinite(value) || value < 0.0f || value >= static_cast<float>(max);
+}
+
+namespace
+{
+
+// One-dimensional squared Euclidean distance transform of a sampled function
+// (Felzenszwalb and Huttenlocher, "Distance Transforms of Sampled Functions", 2012).
+// f: input, d: output, both of n values spaced one unit apart; v and z are scratch space of
+// n and n + 1 values.
+void squaredDistanceTransform1D(
+  const double * f, double * d, const int n, std::vector<int> & v, std::vector<double> & z)
+{
+  int k = 0;
+  v[0] = 0;
+  z[0] = -std::numeric_limits<double>::infinity();
+  z[1] = std::numeric_limits<double>::infinity();
+  for (int q = 1; q < n; q++) {
+    double s = ((f[q] + static_cast<double>(q) * q) -
+      (f[v[k]] + static_cast<double>(v[k]) * v[k])) / (2.0 * q - 2.0 * v[k]);
+    while (s <= z[k]) {
+      k--;
+      s = ((f[q] + static_cast<double>(q) * q) -
+        (f[v[k]] + static_cast<double>(v[k]) * v[k])) / (2.0 * q - 2.0 * v[k]);
+    }
+    k++;
+    v[k] = q;
+    z[k] = s;
+    z[k + 1] = std::numeric_limits<double>::infinity();
+  }
+  k = 0;
+  for (int q = 0; q < n; q++) {
+    while (z[k + 1] < q) {
+      k++;
+    }
+    const double offset = static_cast<double>(q - v[k]);
+    d[q] = offset * offset + f[v[k]];
+  }
+}
+
+}  // namespace
+
+void GridCollisionChecker::buildOutlineOffsets()
+{
+  const double resolution = costmap_->getResolution();
+  if (unoriented_footprint_ == outline_footprint_ && resolution == outline_resolution_ &&
+    outline_offsets_.size() == angles_.size())
+  {
+    return;
+  }
+  outline_offsets_.clear();
+  outline_radius_m_ = 0.0;
+  outline_footprint_ = unoriented_footprint_;
+  outline_resolution_ = resolution;
+  const nav2_costmap_2d::Footprint & footprint = unoriented_footprint_;
+  if (footprint.empty() || !(resolution > 0.0)) {
+    return;
+  }
+
+  // The outline in the robot frame, in metres: every vertex, then points along each edge
+  // (the last vertex joins the first) no more than one cell apart.
+  std::vector<std::pair<double, double>> outline;
+  const size_t n = footprint.size();
+  for (size_t i = 0; i != n; i++) {
+    const auto & a = footprint[i];
+    const auto & b = footprint[(i + 1) % n];
+    const double length = std::hypot(b.x - a.x, b.y - a.y);
+    const unsigned int steps = std::max(
+      1u, static_cast<unsigned int>(std::ceil(length / resolution)));
+    for (unsigned int s = 0; s != steps; s++) {
+      const double t = static_cast<double>(s) / static_cast<double>(steps);
+      outline.emplace_back(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
+    }
+  }
+  for (const auto & p : outline) {
+    outline_radius_m_ = std::max(outline_radius_m_, std::hypot(p.first, p.second));
+  }
+
+  // Oriented per heading bin, in cells
+  outline_offsets_.reserve(angles_.size());
+  for (const float angle : angles_) {
+    const double sin_th = std::sin(angle);
+    const double cos_th = std::cos(angle);
+    std::vector<std::pair<float, float>> oriented;
+    oriented.reserve(outline.size());
+    for (const auto & p : outline) {
+      oriented.emplace_back(
+        static_cast<float>((p.first * cos_th - p.second * sin_th) / resolution),
+        static_cast<float>((p.first * sin_th + p.second * cos_th) / resolution));
+    }
+    outline_offsets_.push_back(std::move(oriented));
+  }
+}
+
+void GridCollisionChecker::rebuildClearanceField(const bool traverse_unknown)
+{
+  const unsigned int size_x = costmap_->getSizeInCellsX();
+  const unsigned int size_y = costmap_->getSizeInCellsY();
+  const size_t cells = static_cast<size_t>(size_x) * size_y;
+  const unsigned char * char_map = costmap_->getCharMap();
+
+  clearance_field_source_.assign(char_map, char_map + cells);
+  clearance_field_size_x_ = size_x;
+  clearance_field_size_y_ = size_y;
+  clearance_field_origin_x_ = costmap_->getOriginX();
+  clearance_field_origin_y_ = costmap_->getOriginY();
+  clearance_field_resolution_ = costmap_->getResolution();
+  clearance_field_unknown_is_obstacle_ = !traverse_unknown;
+  clearance_field_valid_ = true;
+  clearance_field_builds_++;
+
+  // Obstacles are lethal cells, and unknown cells when unknown space may not be traversed
+  // (as the footprint test treats them then). Inflated cells are not obstacles.
+  bool any_obstacle = false;
+  const double far = std::numeric_limits<double>::max() / 4.0;
+  std::vector<double> squared(cells);
+  for (size_t i = 0; i != cells; i++) {
+    const unsigned char cost = char_map[i];
+    const bool obstacle = cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+      (cost == nav2_costmap_2d::NO_INFORMATION && !traverse_unknown);
+    squared[i] = obstacle ? 0.0 : far;
+    any_obstacle = any_obstacle || obstacle;
+  }
+  if (!any_obstacle || cells == 0) {
+    // Nothing to be near: every pose reads free
+    clearance_field_.clear();
+    return;
+  }
+
+  // Exact squared distance between cell centres, in cells: along y, then along x
+  const unsigned int longest = std::max(size_x, size_y);
+  std::vector<double> f(longest), d(longest), z(longest + 1);
+  std::vector<int> v(longest);
+  for (unsigned int x = 0; x != size_x; x++) {
+    for (unsigned int y = 0; y != size_y; y++) {
+      f[y] = squared[static_cast<size_t>(y) * size_x + x];
+    }
+    squaredDistanceTransform1D(f.data(), d.data(), static_cast<int>(size_y), v, z);
+    for (unsigned int y = 0; y != size_y; y++) {
+      squared[static_cast<size_t>(y) * size_x + x] = d[y];
+    }
+  }
+  clearance_field_.resize(cells);
+  const double resolution = clearance_field_resolution_;
+  for (unsigned int y = 0; y != size_y; y++) {
+    double * row = squared.data() + static_cast<size_t>(y) * size_x;
+    squaredDistanceTransform1D(row, d.data(), static_cast<int>(size_x), v, z);
+    for (unsigned int x = 0; x != size_x; x++) {
+      clearance_field_[static_cast<size_t>(y) * size_x + x] =
+        static_cast<float>(std::sqrt(d[x]) * resolution);
+    }
+  }
+}
+
+void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unknown)
+{
+  clearance_ready_ = false;
+  if (!footprint_clearance_enabled_ || footprint_is_radius_ || !costmap_ros_ || !costmap_) {
+    return;
+  }
+  const auto inflation = nav2_costmap_2d::InflationLayer::getInflationLayer(costmap_ros_);
+  if (!inflation) {
+    if (clock_) {
+      RCLCPP_ERROR_THROTTLE(
+        logger_, *clock_, 30000,
+        "footprint_clearance_cost is on, but the planner costmap has no inflation layer to "
+        "take its curve from: the outline clearance cost is not applied.");
+    }
+    return;
+  }
+  const auto layered = costmap_ros_->getLayeredCostmap();
+  const double k = inflation->getCostScalingFactor();
+  const double cutoff = inflation->getInflationRadius() - layered->getInscribedRadius();
+  if (!(k > 0.0) || !(cutoff > 0.0) || !std::isfinite(k) || !std::isfinite(cutoff)) {
+    if (clock_) {
+      RCLCPP_ERROR_THROTTLE(
+        logger_, *clock_, 30000,
+        "footprint_clearance_cost is on, but the inflation layer gives no usable curve "
+        "(cost_scaling_factor %f, inflation radius minus inscribed radius %f): the outline "
+        "clearance cost is not applied.", k, cutoff);
+    }
+    return;
+  }
+
+  buildOutlineOffsets();
+  if (outline_offsets_.empty()) {
+    return;
+  }
+
+  clearance_k_ = static_cast<float>(k);
+  clearance_cutoff_m_ = static_cast<float>(cutoff);
+  // No outline sample is farther from the pose than the circumscribed radius, so a pose
+  // farther than that plus the cutoff from every obstacle has no outline sample inside the
+  // cutoff. The field is read bilinearly, which can be off from the exact distance by up to
+  // half a cell diagonal at each of the two reads: sqrt(2) cells of slack keeps the skip from
+  // dropping a pose whose outline reads inside the cutoff.
+  const double circumscribed = std::max(layered->getCircumscribedRadius(), outline_radius_m_);
+  clearance_gate_m_ = static_cast<float>(
+    circumscribed + cutoff + std::sqrt(2.0) * costmap_->getResolution());
+
+  // The costmap has no update stamp: compare the cells and the grid with the copy the field
+  // was built from, and rebuild on any difference
+  const unsigned int size_x = costmap_->getSizeInCellsX();
+  const unsigned int size_y = costmap_->getSizeInCellsY();
+  const size_t cells = static_cast<size_t>(size_x) * size_y;
+  const bool same = clearance_field_valid_ &&
+    clearance_field_size_x_ == size_x && clearance_field_size_y_ == size_y &&
+    clearance_field_origin_x_ == costmap_->getOriginX() &&
+    clearance_field_origin_y_ == costmap_->getOriginY() &&
+    clearance_field_resolution_ == costmap_->getResolution() &&
+    clearance_field_unknown_is_obstacle_ == !traverse_unknown &&
+    clearance_field_source_.size() == cells &&
+    (cells == 0 || std::memcmp(clearance_field_source_.data(), costmap_->getCharMap(), cells) == 0);
+  if (!same) {
+    rebuildClearanceField(traverse_unknown);
+  }
+  clearance_ready_ = true;
+}
+
+float GridCollisionChecker::getClearanceDistance(const float & x, const float & y) const
+{
+  const float infinity = std::numeric_limits<float>::infinity();
+  if (!clearance_field_valid_ || clearance_field_.empty()) {
+    return infinity;
+  }
+  const unsigned int size_x = clearance_field_size_x_;
+  const unsigned int size_y = clearance_field_size_y_;
+  // Off the map: free. Validity treats such poses through the footprint test, unchanged.
+  if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0f || y < 0.0f ||
+    x >= static_cast<float>(size_x) || y >= static_cast<float>(size_y))
+  {
+    return infinity;
+  }
+  // Field values sit at cell centres (i + 0.5); within half a cell of the map's edge the
+  // edge cells' values are held
+  const double u = std::clamp(static_cast<double>(x) - 0.5, 0.0, static_cast<double>(size_x - 1));
+  const double w = std::clamp(static_cast<double>(y) - 0.5, 0.0, static_cast<double>(size_y - 1));
+  const unsigned int i0 = static_cast<unsigned int>(u);
+  const unsigned int j0 = static_cast<unsigned int>(w);
+  const unsigned int i1 = std::min(i0 + 1, size_x - 1);
+  const unsigned int j1 = std::min(j0 + 1, size_y - 1);
+  const double fu = u - i0;
+  const double fw = w - j0;
+  const auto at = [this, size_x](unsigned int i, unsigned int j) {
+      return static_cast<double>(clearance_field_[static_cast<size_t>(j) * size_x + i]);
+    };
+  const double bottom = at(i0, j0) * (1.0 - fu) + at(i1, j0) * fu;
+  const double top = at(i0, j1) * (1.0 - fu) + at(i1, j1) * fu;
+  return static_cast<float>(bottom * (1.0 - fw) + top * fw);
+}
+
+float GridCollisionChecker::getOutlineClearance(
+  const float & x, const float & y, const float & angle_bin) const
+{
+  float minimum = std::numeric_limits<float>::infinity();
+  const int num_bins = static_cast<int>(outline_offsets_.size());
+  if (num_bins == 0 || !std::isfinite(angle_bin)) {
+    return minimum;
+  }
+  for (const auto & offset : outline_offsets_[nearestBin(angle_bin, num_bins)]) {
+    minimum = std::min(minimum, getClearanceDistance(x + offset.first, y + offset.second));
+  }
+  return minimum;
+}
+
+float GridCollisionChecker::getFootprintClearanceCost(
+  const float & x, const float & y, const float & angle_bin)
+{
+  if (!footprintClearanceCostActive()) {
+    return 0.0f;
+  }
+  // Skip gate: one read at the pose
+  if (!(getClearanceDistance(x, y) <= clearance_gate_m_)) {
+    return 0.0f;
+  }
+  const float d = getOutlineClearance(x, y, angle_bin);
+  if (!(d <= clearance_cutoff_m_)) {
+    return 0.0f;
+  }
+  // The inflation layer's curve, measured from the outline instead of the inscribed circle
+  const float max_cost = static_cast<float>(nav2_costmap_2d::MAX_NON_OBSTACLE);
+  if (d <= 0.0f) {
+    return max_cost;
+  }
+  return max_cost * std::exp(-clearance_k_ * d);
 }
 
 }  // namespace nav2_smac_planner

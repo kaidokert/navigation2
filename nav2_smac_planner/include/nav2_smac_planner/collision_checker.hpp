@@ -128,7 +128,97 @@ public:
    */
   bool outsideRange(const unsigned int & max, const float & value);
 
+  /**
+   * @brief Turn the footprint outline clearance cost on or off (GENERIC, default off).
+   * When on, inCollision(x, y, theta, ...) leaves validity unchanged, and for a valid pose
+   * getCost() returns max(pose cell cost, outline cost). Only SmacPlannerHybrid sets it.
+   * @param enabled Whether the outline clearance cost is applied
+   */
+  void setFootprintClearanceCost(const bool enabled) {footprint_clearance_enabled_ = enabled;}
+
+  /**
+   * @brief Whether the outline clearance cost is on and its inputs are usable for this search
+   * @return true when getCost() includes the outline cost
+   */
+  bool footprintClearanceCostActive() const
+  {
+    return footprint_clearance_enabled_ && clearance_ready_ && !footprint_is_radius_;
+  }
+
+  /**
+   * @brief Read the outline clearance inputs for one search: the inflation layer's
+   * cost_scaling_factor and inflation radius, and the layered costmap's inscribed and
+   * circumscribed radii. Rebuild the distance field when the searched costmap differs from
+   * the copy it was built from (an exact compare of the cells, size, origin and resolution,
+   * and of traverse_unknown). Call with the costmap locked, after setFootprint(). Does
+   * nothing while the option is off.
+   * @param traverse_unknown Whether unknown cells may be traversed; when not, they are
+   * obstacles for the distance field as well
+   */
+  void prepareFootprintClearanceCost(const bool traverse_unknown);
+
+  /**
+   * @brief The outline clearance cost of a pose, from the distance field: 252 at zero
+   * clearance, 252 * exp(-k * d) up to the cutoff (inflation radius - inscribed radius),
+   * 0 beyond it. Requires prepareFootprintClearanceCost().
+   * @param x X coordinate of pose, continuous cells
+   * @param y Y coordinate of pose, continuous cells
+   * @param angle_bin Heading bin number of pose (NOT radians)
+   * @return the outline cost, 0 when the term is inactive
+   */
+  float getFootprintClearanceCost(const float & x, const float & y, const float & angle_bin);
+
+  /**
+   * @brief The distance field read bilinearly at a point, in metres: the distance to the
+   * nearest obstacle cell centre, centre to centre as the inflation layer measures it.
+   * Points off the map read +infinity (free).
+   * @param x X coordinate, continuous cells
+   * @param y Y coordinate, continuous cells
+   * @return the distance in metres
+   */
+  float getClearanceDistance(const float & x, const float & y) const;
+
+  /**
+   * @brief Number of times the distance field was rebuilt (for tests of the cache)
+   * @return the rebuild count
+   */
+  unsigned int getClearanceFieldBuilds() const {return clearance_field_builds_;}
+
+  /**
+   * @brief The minimum distance field reading on the oriented outline of a pose, in metres
+   * @param x X coordinate of pose, continuous cells
+   * @param y Y coordinate of pose, continuous cells
+   * @param angle_bin Heading bin number of pose (NOT radians)
+   * @return the minimum, +infinity when no outline is set
+   */
+  float getOutlineClearance(const float & x, const float & y, const float & angle_bin) const;
+
 protected:
+  /**
+   * @brief The validity test of inCollision(x, y, theta, ...), which sets center_cost_
+   */
+  bool poseInCollision(
+    const float & x,
+    const float & y,
+    const float & theta,
+    const bool & traverse_unknown);
+
+  /**
+   * @brief The precomputed heading bin nearest to angle_bin, wrapped into [0, num_bins)
+   */
+  static int nearestBin(const float & angle_bin, const int num_bins);
+
+  /**
+   * @brief Precompute the outline sample offsets per heading bin, in cells of the searched
+   * grid: every vertex, and points no more than one cell apart along each edge
+   */
+  void buildOutlineOffsets();
+
+  /**
+   * @brief Rebuild the exact Euclidean distance field from the searched costmap
+   */
+  void rebuildClearanceField(const bool traverse_unknown);
+
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
   std::vector<nav2_costmap_2d::Footprint> oriented_footprints_;
   nav2_costmap_2d::Footprint unoriented_footprint_;
@@ -138,6 +228,34 @@ protected:
   float possible_collision_cost_{-1};
   rclcpp::Logger logger_{rclcpp::get_logger("SmacPlannerCollisionChecker")};
   rclcpp::Clock::SharedPtr clock_;
+
+  // Footprint outline clearance cost (default off)
+  bool footprint_clearance_enabled_{false};
+  // Inputs read for the current search are usable (inflation layer found, cutoff > 0)
+  bool clearance_ready_{false};
+  // cost_scaling_factor (1/m), cutoff = inflation radius - inscribed radius (m), and the
+  // pose distance beyond which no outline sample can be inside the cutoff (m)
+  float clearance_k_{0.0f};
+  float clearance_cutoff_m_{0.0f};
+  float clearance_gate_m_{0.0f};
+  // Distance field in metres, one value per cell centre; empty when the map has no obstacle
+  std::vector<float> clearance_field_;
+  bool clearance_field_valid_{false};
+  // What the field was built from: an exact copy of the cells and the grid geometry
+  std::vector<unsigned char> clearance_field_source_;
+  unsigned int clearance_field_size_x_{0};
+  unsigned int clearance_field_size_y_{0};
+  double clearance_field_origin_x_{0.0};
+  double clearance_field_origin_y_{0.0};
+  double clearance_field_resolution_{0.0};
+  bool clearance_field_unknown_is_obstacle_{false};
+  unsigned int clearance_field_builds_{0};
+  // Outline sample offsets per heading bin, in cells, and what they were built from
+  std::vector<std::vector<std::pair<float, float>>> outline_offsets_;
+  nav2_costmap_2d::Footprint outline_footprint_;
+  double outline_resolution_{0.0};
+  // Largest outline sample distance from the pose, in metres
+  double outline_radius_m_{0.0};
 };
 
 }  // namespace nav2_smac_planner

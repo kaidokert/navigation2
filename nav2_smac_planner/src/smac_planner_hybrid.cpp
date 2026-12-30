@@ -187,6 +187,17 @@ void SmacPlannerHybrid::configure(
     node, name + ".downsample_obstacle_heuristic", rclcpp::ParameterValue(true));
   node->get_parameter(
     name + ".downsample_obstacle_heuristic", _search_info.downsample_obstacle_heuristic);
+  // GENERIC. Default false. When true, a valid pose costs the larger of its cell's cost and
+  // the inflation layer's curve applied to the clearance of the padded footprint outline, so
+  // the cost sees which way the robot faces. Validity is unchanged. The curve's scaling
+  // factor and cutoff (inflation radius minus inscribed radius) are read from the planner
+  // costmap's inflation layer on every plan. analytic_expansion_max_cost compares this cost
+  // when it is on: a max cost below 252 then refuses shots that pass with the outline near a
+  // wall, not only those with the pose cell near one.
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".footprint_clearance_cost", rclcpp::ParameterValue(false));
+  node->get_parameter(
+    name + ".footprint_clearance_cost", _search_info.footprint_clearance_cost);
 
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".analytic_expansion_max_length", rclcpp::ParameterValue(3.0));
@@ -495,6 +506,10 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
     _costmap_ros->getRobotFootprint(),
     _costmap_ros->getUseRadius(),
     findCircumscribedCost(_costmap_ros, costmap->getResolution()));
+  // Outline clearance cost (off by default): refreshes its inputs from the inflation layer
+  // and rebuilds the distance field only when the searched costmap's contents changed.
+  _collision_checker.setFootprintClearanceCost(_search_info.footprint_clearance_cost);
+  _collision_checker.prepareFootprintClearanceCost(_allow_unknown);
   _a_star->setCollisionChecker(&_collision_checker);
 
   // Set starting point, in A* bin search coordinates
@@ -980,6 +995,10 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
       } else if (name == _name + ".use_quadratic_cost_penalty") {
         _search_info.use_quadratic_cost_penalty = parameter.as_bool();
         reinit_a_star = true;
+      } else if (name == _name + ".footprint_clearance_cost") {
+        // Applied to the collision checker at the start of every plan; A* does not read it,
+        // so no re-initialisation is needed
+        _search_info.footprint_clearance_cost = parameter.as_bool();
       }
     } else if (type == ParameterType::PARAMETER_INTEGER) {
       if (name == _name + ".downsampling_factor") {

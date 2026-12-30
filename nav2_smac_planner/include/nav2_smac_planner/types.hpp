@@ -58,6 +58,11 @@ struct SearchInfo
   // Directory for persisting precomputed SE(2) distance heuristic tables.
   // Empty disables the disk cache. Appended last to preserve positional aggregate init.
   std::string distance_heuristic_cache_dir;
+  // GENERIC. Hybrid only. When true, a valid pose's cost is the larger of the pose cell's
+  // cost and a cost read from the clearance of the padded footprint outline (the inflation
+  // layer's curve, applied to the outline). Validity is unchanged. Default false: off is
+  // today's behaviour. Appended last to preserve positional aggregate init.
+  bool footprint_clearance_cost{false};
 };
 
 /**

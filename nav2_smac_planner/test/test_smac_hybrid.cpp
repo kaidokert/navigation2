@@ -145,6 +145,97 @@ TEST(SmacTest, footprint_skip_threshold_follows_the_searched_grid)
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
+class ClearancePlanner : public nav2_smac_planner::SmacPlannerHybrid
+{
+public:
+  bool option() const {return _search_info.footprint_clearance_cost;}
+  bool active() const {return _collision_checker.footprintClearanceCostActive();}
+};
+
+// footprint_clearance_cost: declared false, carried to the collision checker on every plan,
+// changed by the dynamic parameter callback; a plan after on and off again is today's plan
+TEST(SmacTest, footprint_clearance_cost_is_off_by_default_and_dynamic)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("SmacClearanceTest");
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    "clearance_costmap", "", "clearance_costmap", true);
+  costmap_ros->set_parameter(
+    rclcpp::Parameter("plugins", std::vector<std::string>{"inflation_layer"}));
+  costmap_ros->declare_parameter(
+    "inflation_layer.plugin", std::string("nav2_costmap_2d::InflationLayer"));
+  costmap_ros->declare_parameter("inflation_layer.inflation_radius", 0.38);
+  costmap_ros->declare_parameter("inflation_layer.cost_scaling_factor", 2.5);
+  costmap_ros->set_parameter(
+    rclcpp::Parameter(
+      "footprint",
+      std::string("[[0.276,0.151],[0.276,-0.151],[-0.050,-0.151],[-0.050,0.151]]")));
+  costmap_ros->set_parameter(rclcpp::Parameter("footprint_padding", 0.02));
+  ASSERT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    nav2_util::CallbackReturn::SUCCESS);
+  costmap_ros->pause();
+  costmap_ros->getLayeredCostmap()->resizeMap(150, 80, 0.02, 0.0, 0.0);
+  // A wall along y = 0.91 m and its inflation, centre to centre as the layer writes it
+  auto * costmap = costmap_ros->getCostmap();
+  const auto inflation = nav2_costmap_2d::InflationLayer::getInflationLayer(costmap_ros);
+  for (unsigned int x = 0; x != 150; x++) {
+    for (unsigned int y = 0; y != 80; y++) {
+      const double cells = std::abs(static_cast<double>(y) - 45.0);
+      costmap->setCost(
+        x, y, cells * 0.02 <= inflation->getInflationRadius() ?
+        inflation->computeCost(cells) : nav2_costmap_2d::FREE_SPACE);
+    }
+  }
+
+  node->declare_parameter("test.minimum_turning_radius", 0.4);
+  node->declare_parameter("test.lookup_table_size", 5.0);
+  node->declare_parameter("test.smooth_path", false);
+  node->declare_parameter("test.motion_model_for_search", std::string("REEDS_SHEPP"));
+
+  auto planner = std::make_unique<ClearancePlanner>();
+  planner->configure(node, "test", nullptr, costmap_ros);
+  planner->activate();
+  EXPECT_FALSE(node->get_parameter("test.footprint_clearance_cost").as_bool());
+  EXPECT_FALSE(planner->option());
+
+  geometry_msgs::msg::PoseStamped start, goal;
+  start.header.frame_id = "map";
+  start.pose.position.x = 0.4;
+  start.pose.position.y = 0.6;
+  start.pose.orientation.w = 1.0;
+  goal = start;
+  goal.pose.position.x = 2.4;
+  auto no_cancel = []() {return false;};
+
+  const auto plan_today = planner->createPlan(start, goal, no_cancel);
+  EXPECT_FALSE(planner->active());
+  ASSERT_GE(plan_today.poses.size(), 2u);
+
+  ASSERT_TRUE(
+    node->set_parameters_atomically(
+      {rclcpp::Parameter("test.footprint_clearance_cost", true)}).successful);
+  EXPECT_TRUE(planner->option());
+  const auto plan_on = planner->createPlan(start, goal, no_cancel);
+  EXPECT_TRUE(planner->active());
+  EXPECT_GE(plan_on.poses.size(), 2u);
+
+  ASSERT_TRUE(
+    node->set_parameters_atomically(
+      {rclcpp::Parameter("test.footprint_clearance_cost", false)}).successful);
+  EXPECT_FALSE(planner->option());
+  const auto plan_off = planner->createPlan(start, goal, no_cancel);
+  EXPECT_FALSE(planner->active());
+  ASSERT_EQ(plan_off.poses.size(), plan_today.poses.size());
+  for (size_t i = 0; i != plan_today.poses.size(); i++) {
+    EXPECT_EQ(plan_off.poses[i].pose, plan_today.poses[i].pose);
+  }
+
+  planner->deactivate();
+  planner->cleanup();
+  planner.reset();
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
 // SMAC smoke tests for plugin-level issues rather than algorithms
 // (covered by more extensively testing in other files)
 // System tests in nav2_system_tests will actually plan with this work
