@@ -135,8 +135,12 @@ bool GridCollisionChecker::inCollision(
   const bool collision = poseInCollision(x, y, angle_bin, traverse_unknown);
   // Validity is the test above alone. The outline clearance cost (default off) only raises
   // the cost of a valid pose: the node cost is max(pose cell cost, outline cost).
-  if (!collision && footprintClearanceCostActive() && !std::isnan(center_cost_)) {
-    center_cost_ = std::max(center_cost_, getFootprintClearanceCost(x, y, angle_bin));
+  if (!collision && !std::isnan(center_cost_)) {
+    if (footprintBandCostActive()) {
+      center_cost_ = applyFootprintBandCost(x, y, angle_bin, center_cost_);
+    } else if (footprintClearanceCostActive()) {
+      center_cost_ = std::max(center_cost_, getFootprintClearanceCost(x, y, angle_bin));
+    }
   }
   return collision;
 }
@@ -460,7 +464,11 @@ bool GridCollisionChecker::isClearanceObstacle(
 void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unknown)
 {
   clearance_ready_ = false;
-  if (!footprint_clearance_enabled_ || footprint_is_radius_ || !costmap_ros_ || !costmap_) {
+  band_evaluations_ = 0;
+  band_hits_ = 0;
+  if (!(footprint_clearance_enabled_ || band_enabled_) || footprint_is_radius_ || !costmap_ros_ ||
+    !costmap_)
+  {
     return;
   }
   const auto inflation = nav2_costmap_2d::InflationLayer::getInflationLayer(costmap_ros_);
@@ -503,6 +511,9 @@ void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unk
   const double circumscribed = std::max(layered->getCircumscribedRadius(), outline_radius_m_);
   clearance_gate_m_ = static_cast<float>(
     circumscribed + cutoff + std::sqrt(2.0) * costmap_->getResolution());
+  // PROTOTYPE band: the same skip, with the band in place of the cutoff
+  band_gate_m_ = static_cast<float>(
+    circumscribed + band_m_ + std::sqrt(2.0) * costmap_->getResolution());
 
   // The costmap has no update stamp. The field depends only on which cells are obstacles
   // (lethal, and unknown when not traversable) and on the grid: compare that obstacle mask,
@@ -631,6 +642,34 @@ float GridCollisionChecker::getFootprintClearanceCost(
     return max_cost;
   }
   return max_cost * std::exp(-clearance_k_ * d);
+}
+
+float GridCollisionChecker::applyFootprintBandCost(
+  const float & x, const float & y, const float & angle_bin, const float & cost)
+{
+  // Skip gate: one read at the pose
+  if (!(getClearanceDistance(x, y) <= band_gate_m_)) {
+    return cost;
+  }
+  band_evaluations_++;
+  const float d = std::max(0.0f, getOutlineClearance(x, y, angle_bin));
+  if (!(d < band_m_)) {
+    return cost;
+  }
+  band_hits_++;
+  const float depth = (band_m_ - d) / band_m_;
+  const float added = band_weight_ * depth * depth;
+  // Express the added traversal factor as a raised pose cost, so the search's traversal cost
+  // and the analytic shot scoring (both cost_penalty-scaled) carry it, as F1's cost did
+  const float max_cost = static_cast<float>(nav2_costmap_2d::MAX_NON_OBSTACLE);
+  const float n = cost / max_cost;
+  float raised_n;
+  if (band_quadratic_) {
+    raised_n = std::sqrt(n * n + added / band_cost_penalty_);
+  } else {
+    raised_n = n + added / band_cost_penalty_;
+  }
+  return std::max(cost, std::min(max_cost, raised_n * max_cost));
 }
 
 }  // namespace nav2_smac_planner

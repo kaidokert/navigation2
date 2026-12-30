@@ -138,13 +138,48 @@ public:
   void setFootprintClearanceCost(const bool enabled) {footprint_clearance_enabled_ = enabled;}
 
   /**
+   * @brief PROTOTYPE (F1b). Turn the band cost on or off. When on, it replaces the outline
+   * clearance cost: a valid pose's cost is raised so that the search's traversal factor
+   * (1 + cost_penalty * n^2, or 1 + cost_penalty * n when not quadratic, n = cost / 252)
+   * gains weight * max(0, band - d_out)^2 / band^2, capped at cost 252.
+   */
+  void setFootprintBandCost(
+    const bool enabled, const float band_m, const float weight,
+    const float cost_penalty, const bool quadratic)
+  {
+    band_enabled_ = enabled;
+    band_m_ = band_m;
+    band_weight_ = weight;
+    band_cost_penalty_ = cost_penalty;
+    band_quadratic_ = quadratic;
+  }
+
+  /** @brief PROTOTYPE counters since the last prepare: outline evaluations, in-band poses */
+  unsigned long long getBandEvaluations() const {return band_evaluations_;}
+  unsigned long long getBandHits() const {return band_hits_;}
+
+  /**
    * @brief Whether the outline clearance cost is on and its inputs are usable for this search
    * @return true when getCost() includes the outline cost
    */
   bool footprintClearanceCostActive() const
   {
-    return footprint_clearance_enabled_ && clearance_ready_ && !footprint_is_radius_;
+    return footprint_clearance_enabled_ && !band_enabled_ && clearance_ready_ &&
+           !footprint_is_radius_;
   }
+
+  /** @brief PROTOTYPE: whether the band cost is on and usable for this search */
+  bool footprintBandCostActive() const
+  {
+    return band_enabled_ && clearance_ready_ && !footprint_is_radius_ && band_m_ > 0.0f &&
+           band_weight_ > 0.0f && band_cost_penalty_ > 0.0f;
+  }
+
+  /**
+   * @brief PROTOTYPE: the pose cost raised by the band term (never lowered)
+   */
+  float applyFootprintBandCost(
+    const float & x, const float & y, const float & angle_bin, const float & cost);
 
   /**
    * @brief Read the outline clearance inputs for one search: the inflation layer's
@@ -245,6 +280,15 @@ protected:
 
   // Footprint outline clearance cost (default off)
   bool footprint_clearance_enabled_{false};
+  // PROTOTYPE band cost (default off)
+  bool band_enabled_{false};
+  float band_m_{0.06f};
+  float band_weight_{2.0f};
+  float band_cost_penalty_{0.0f};
+  bool band_quadratic_{true};
+  float band_gate_m_{0.0f};
+  unsigned long long band_evaluations_{0};
+  unsigned long long band_hits_{0};
   // Inputs read for the current search are usable (inflation layer found, cutoff > 0)
   bool clearance_ready_{false};
   // cost_scaling_factor (1/m), cutoff = inflation radius - inscribed radius (m), and the

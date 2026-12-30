@@ -63,6 +63,14 @@ struct SearchInfo
   // layer's curve, applied to the outline). Validity is unchanged. Default false: off is
   // today's behaviour. Appended last to preserve positional aggregate init.
   bool footprint_clearance_cost{false};
+  // PROTOTYPE (F1b band). When true, replaces footprint_clearance_cost: a valid pose's
+  // traversal factor gains w * max(0, B - d_out)^2 / B^2 per unit length, d_out the outline
+  // clearance. Default false.
+  bool footprint_band_cost{false};
+  // ROBOT/ROOM. B, metres.
+  float footprint_band_m{0.06f};
+  // GENERIC. w, traversal cost per unit length at d_out = 0.
+  float footprint_band_weight{2.0f};
 };
 
 /**

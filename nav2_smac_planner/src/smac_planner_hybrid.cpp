@@ -200,6 +200,16 @@ void SmacPlannerHybrid::configure(
     node, name + ".footprint_clearance_cost", rclcpp::ParameterValue(false));
   node->get_parameter(
     name + ".footprint_clearance_cost", _search_info.footprint_clearance_cost);
+  // PROTOTYPE (F1b band cost, default off; replaces footprint_clearance_cost when on)
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".footprint_band_cost", rclcpp::ParameterValue(false));
+  node->get_parameter(name + ".footprint_band_cost", _search_info.footprint_band_cost);
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".footprint_band_m", rclcpp::ParameterValue(0.06));
+  node->get_parameter(name + ".footprint_band_m", _search_info.footprint_band_m);
+  nav2_util::declare_parameter_if_not_declared(
+    node, name + ".footprint_band_weight", rclcpp::ParameterValue(2.0));
+  node->get_parameter(name + ".footprint_band_weight", _search_info.footprint_band_weight);
 
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".analytic_expansion_max_length", rclcpp::ParameterValue(3.0));
@@ -511,6 +521,10 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
   // Outline clearance cost (off by default): refreshes its inputs from the inflation layer
   // and rebuilds the distance field only when the searched costmap's contents changed.
   _collision_checker.setFootprintClearanceCost(_search_info.footprint_clearance_cost);
+  _collision_checker.setFootprintBandCost(
+    _search_info.footprint_band_cost, _search_info.footprint_band_m,
+    _search_info.footprint_band_weight, _search_info.cost_penalty,
+    _search_info.use_quadratic_cost_penalty);
   _collision_checker.prepareFootprintClearanceCost(_allow_unknown);
   _a_star->setCollisionChecker(&_collision_checker);
 
@@ -728,6 +742,15 @@ nav_msgs::msg::Path SmacPlannerHybrid::createPlan(
     std::abort();
   }
   double time_remaining = _max_planning_time - static_cast<double>(time_span.count());
+
+  // PROTOTYPE instrumentation (F1b screen): one line per found plan
+  RCLCPP_INFO(
+    _logger,
+    "F1B_PROTO start=(%.3f,%.3f) goal=(%.3f,%.3f) iterations=%d band_on=%d "
+    "band_evals=%llu band_hits=%llu search_ms=%.2f",
+    start.pose.position.x, start.pose.position.y, goal.pose.position.x, goal.pose.position.y,
+    num_iterations, _collision_checker.footprintBandCostActive() ? 1 : 0,
+    _collision_checker.getBandEvaluations(), _collision_checker.getBandHits(), search_ms);
 
 #ifdef BENCHMARK_TESTING
   std::cout << "It took " << time_span.count() * 1000 <<
@@ -950,6 +973,10 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
       } else if (name == _name + ".cost_penalty") {
         reinit_a_star = true;
         _search_info.cost_penalty = static_cast<float>(parameter.as_double());
+      } else if (name == _name + ".footprint_band_m") {
+        _search_info.footprint_band_m = static_cast<float>(parameter.as_double());
+      } else if (name == _name + ".footprint_band_weight") {
+        _search_info.footprint_band_weight = static_cast<float>(parameter.as_double());
       } else if (name == _name + ".retrospective_penalty") {
         reinit_a_star = true;
         _search_info.retrospective_penalty = static_cast<float>(parameter.as_double());
@@ -1001,6 +1028,8 @@ SmacPlannerHybrid::dynamicParametersCallback(std::vector<rclcpp::Parameter> para
         // Applied to the collision checker at the start of every plan; A* does not read it,
         // so no re-initialisation is needed
         _search_info.footprint_clearance_cost = parameter.as_bool();
+      } else if (name == _name + ".footprint_band_cost") {
+        _search_info.footprint_band_cost = parameter.as_bool();
       }
     } else if (type == ParameterType::PARAMETER_INTEGER) {
       if (name == _name + ".downsampling_factor") {
