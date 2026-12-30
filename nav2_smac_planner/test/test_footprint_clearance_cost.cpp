@@ -22,6 +22,7 @@
 #include <cstdio>
 #include <limits>
 #include <memory>
+#include <random>
 #include <string>
 #include <utility>
 #include <vector>
@@ -354,33 +355,132 @@ TEST(FootprintClearanceCost, field_is_rebuilt_after_an_in_place_change)
   EXPECT_NEAR(
     checker.getClearanceDistance(33.5f, 54.5f), std::hypot(2.5, 3.5) * kResolution, 1e-5);
 
-  // A cost that is not an obstacle changes the contents too: rebuilt, same distances
+  // A cost that is not an obstacle does not change the field: no rebuild
   costmap->setCost(10, 10, 100);
   checker.prepareFootprintClearanceCost(true);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 2u);
+
+  // The unknown rule changing (allow_unknown) with no unknown cell: same obstacles, no rebuild
+  checker.prepareFootprintClearanceCost(false);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 2u);
+  // With an unknown cell, the rule decides whether it is an obstacle: rebuilt on each change
+  costmap->setCost(20, 60, NO_INFORMATION);
+  checker.prepareFootprintClearanceCost(true);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 2u);
+  checker.prepareFootprintClearanceCost(false);
   EXPECT_EQ(checker.getClearanceFieldBuilds(), 3u);
   EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 9.5 * kResolution, 1e-5);
-
-  // The unknown rule changing (allow_unknown) is a change
-  checker.prepareFootprintClearanceCost(false);
+  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 57.5f), 2.5 * kResolution, 1e-5);
+  checker.prepareFootprintClearanceCost(true);
   EXPECT_EQ(checker.getClearanceFieldBuilds(), 4u);
-  checker.prepareFootprintClearanceCost(false);
-  EXPECT_EQ(checker.getClearanceFieldBuilds(), 4u);
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
 
-  // Another costmap object (as when the downsampler is re-created), even with equal
-  // contents, is a change
-  nav2_costmap_2d::Costmap2D copy(*costmap);
-  checker.setCostmap(&copy);
-  checker.prepareFootprintClearanceCost(false);
-  EXPECT_EQ(checker.getClearanceFieldBuilds(), 5u);
-  checker.setCostmap(costmap);
-  checker.prepareFootprintClearanceCost(false);
-  EXPECT_EQ(checker.getClearanceFieldBuilds(), 6u);
+// (d, T1) The grid moving with byte-identical cells is a change, and so is a new resolution
+TEST(FootprintClearanceCost, field_is_rebuilt_when_the_grid_moves_or_is_rescaled)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("clearance_grid");
+  auto costmap_ros = inflatedCostmap("clearance_grid_map");
+  auto * costmap = costmap_ros->getCostmap();
+  paint(costmap_ros, column(80, 0, 99), false);
+  const std::vector<unsigned char> cells(
+    costmap->getCharMap(), costmap->getCharMap() + 100 * 100);
+  auto checker = makeChecker(costmap_ros, node, true);
+  ASSERT_EQ(checker.getClearanceFieldBuilds(), 1u);
 
-  // The grid moving is a change
+  // Same size and resolution, origin moved, the same bytes
   costmap_ros->getLayeredCostmap()->resizeMap(100, 100, kResolution, 1.0, 0.0);
   paint(costmap_ros, column(80, 0, 99), false);
-  checker.prepareFootprintClearanceCost(false);
-  EXPECT_EQ(checker.getClearanceFieldBuilds(), 7u);
+  ASSERT_TRUE(std::equal(cells.begin(), cells.end(), costmap->getCharMap()));
+  checker.prepareFootprintClearanceCost(true);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 2u);
+
+  // Same size and origin, another resolution, the same bytes: the field (in metres) scales
+  const double coarse = 2.0 * kResolution;
+  costmap_ros->getLayeredCostmap()->resizeMap(100, 100, coarse, 1.0, 0.0);
+  paint(costmap_ros, column(80, 0, 99), false);
+  ASSERT_TRUE(std::equal(cells.begin(), cells.end(), costmap->getCharMap()));
+  checker.prepareFootprintClearanceCost(true);
+  EXPECT_EQ(checker.getClearanceFieldBuilds(), 3u);
+  EXPECT_NEAR(checker.getClearanceDistance(20.5f, 50.5f), 59.5 * coarse, 1e-5);
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
+// (T4) The whole field against brute force on small random grids: every cell centre reads
+// the exact distance to the nearest obstacle cell's square
+TEST(FootprintClearanceCost, field_matches_brute_force_on_random_grids)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("clearance_random");
+  auto costmap_ros = inflatedCostmap("clearance_random_map");
+  auto * costmap = costmap_ros->getCostmap();
+  std::mt19937 random(20261230u);
+  for (int trial = 0; trial != 200; trial++) {
+    const unsigned int size_x = 1 + random() % 23;
+    const unsigned int size_y = 1 + random() % 23;
+    costmap_ros->getLayeredCostmap()->resizeMap(size_x, size_y, kResolution, 0.0, 0.0);
+    const unsigned int percent = 1 + random() % 35;
+    const bool traverse_unknown = random() % 2 == 0;
+    Cells obstacles;
+    for (unsigned int x = 0; x != size_x; x++) {
+      for (unsigned int y = 0; y != size_y; y++) {
+        unsigned char cost = FREE_SPACE;
+        const unsigned int roll = random() % 100;
+        if (roll < percent) {
+          cost = (roll % 3 == 0) ? NO_INFORMATION : LETHAL_OBSTACLE;
+        } else if (roll < percent + 10) {
+          cost = static_cast<unsigned char>(1 + random() % 252);
+        }
+        costmap->setCost(x, y, cost);
+        if (cost == LETHAL_OBSTACLE || (cost == NO_INFORMATION && !traverse_unknown)) {
+          obstacles.emplace_back(x, y);
+        }
+      }
+    }
+    auto checker = makeChecker(costmap_ros, node, true, traverse_unknown);
+    for (unsigned int x = 0; x != size_x; x++) {
+      for (unsigned int y = 0; y != size_y; y++) {
+        double expected = std::numeric_limits<double>::infinity();
+        for (const auto & c : obstacles) {
+          const double dx = std::max(std::abs(static_cast<double>(x) - c.first) - 0.5, 0.0);
+          const double dy = std::max(std::abs(static_cast<double>(y) - c.second) - 0.5, 0.0);
+          expected = std::min(expected, std::hypot(dx, dy) * kResolution);
+        }
+        const float read = checker.getClearanceDistance(x + 0.5f, y + 0.5f);
+        if (std::isinf(expected)) {
+          ASSERT_TRUE(std::isinf(read)) << trial << ": " << x << ", " << y;
+        } else {
+          ASSERT_NEAR(read, expected, 1e-5) << trial << ": " << x << ", " << y;
+        }
+      }
+    }
+  }
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+}
+
+// (T6) A field whose size does not match the grid it is indexed with reads free, not out of
+// bounds (the state a failed rebuild must never leave behind)
+class FieldProbe : public nav2_smac_planner::GridCollisionChecker
+{
+public:
+  using GridCollisionChecker::GridCollisionChecker;
+  void shrinkField() {clearance_field_.resize(clearance_field_.size() / 2);}
+  bool fieldValid() const {return clearance_field_valid_;}
+};
+
+TEST(FootprintClearanceCost, mismatched_field_size_reads_free)
+{
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>("clearance_guard");
+  auto costmap_ros = inflatedCostmap("clearance_guard_map");
+  paint(costmap_ros, column(80, 0, 99), false);
+  FieldProbe checker(costmap_ros, kBins, node);
+  checker.setFootprint(costmap_ros->getRobotFootprint(), false, 0.0);
+  checker.setFootprintClearanceCost(true);
+  checker.prepareFootprintClearanceCost(true);
+  ASSERT_TRUE(checker.fieldValid());
+  ASSERT_NEAR(checker.getClearanceDistance(70.5f, 90.5f), 9.5 * kResolution, 1e-5);
+  checker.shrinkField();
+  EXPECT_TRUE(std::isinf(checker.getClearanceDistance(70.5f, 90.5f)));
+  EXPECT_TRUE(std::isinf(checker.getClearanceDistance(10.5f, 10.5f)));
   costmap_ros->on_cleanup(rclcpp_lifecycle::State());
 }
 
@@ -511,7 +611,7 @@ TEST(FootprintClearanceCost, nose_toward_a_wall_counts_beyond_the_inflation_radi
   auto checker = makeChecker(costmap_ros, node, true);
   const float px = 20.5f, py = 50.5f;
   ASSERT_NEAR((43 - px) * kResolution, 0.45, 1e-9);
-  ASSERT_EQ(costmap_ros->getCostmap()->getCost(21, 50), FREE_SPACE);
+  ASSERT_EQ(costmap_ros->getCostmap()->getCost(20, 50), FREE_SPACE);  // the pose is in cell 20
   const double d = 43 * kResolution - (px * kResolution + 0.276 + kPadding);
 
   EXPECT_FALSE(checker.inCollision(px, py, 0.0f, true));

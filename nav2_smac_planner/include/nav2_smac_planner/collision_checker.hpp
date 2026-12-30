@@ -149,10 +149,10 @@ public:
   /**
    * @brief Read the outline clearance inputs for one search: the inflation layer's
    * cost_scaling_factor and inflation radius, and the layered costmap's inscribed and
-   * circumscribed radii. Rebuild the distance field when the searched costmap differs from
-   * the copy it was built from (an exact compare of the cells, size, origin and resolution,
-   * and of traverse_unknown). Call with the costmap locked, after setFootprint(). Does
-   * nothing while the option is off.
+   * circumscribed radii. Rebuild the distance field when the searched costmap's obstacle
+   * cells (lethal, plus unknown when not traversable), size, origin or resolution differ
+   * from those it was built from. Call with the costmap locked, after setFootprint() and
+   * setCostmap(). Does nothing while the option is off.
    * @param traverse_unknown Whether unknown cells may be traversed; when not, they are
    * obstacles for the distance field as well
    */
@@ -175,6 +175,10 @@ public:
    * to the nearest obstacle cell's edge (the nearest point of that cell's square), so an
    * obstacle cell reads 0 and its side neighbours half a cell. (The inflation layer measures
    * centre to centre instead; on a straight wall the two differ by half a cell.)
+   * Exact at cell centres only: between them the bilinear read can differ from the exact
+   * distance by up to half a cell diagonal (about 0.71 cell), most near obstacle corners;
+   * across a straight wall's rows it is exact. A point inside an obstacle cell can read up
+   * to about half a cell instead of 0.
    * Points off the map read +infinity (free).
    * @param x X coordinate, continuous cells
    * @param y Y coordinate, continuous cells
@@ -223,6 +227,12 @@ protected:
    */
   void rebuildClearanceField(const bool traverse_unknown);
 
+  /**
+   * @brief Whether a cell is an obstacle of the distance field: lethal, or unknown when
+   * unknown space may not be traversed
+   */
+  static bool isClearanceObstacle(const unsigned char cost, const bool traverse_unknown);
+
   std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros_;
   std::vector<nav2_costmap_2d::Footprint> oriented_footprints_;
   nav2_costmap_2d::Footprint unoriented_footprint_;
@@ -246,18 +256,26 @@ protected:
   // cell's edge (see getClearanceDistance()); empty when the map has no obstacle
   std::vector<float> clearance_field_;
   bool clearance_field_valid_{false};
-  // What the field was built from: an exact copy of the cells and the grid geometry
-  std::vector<unsigned char> clearance_field_source_;
+  // What the field was built from: which cells were obstacles (1) and the grid
+  std::vector<unsigned char> clearance_field_mask_;
   unsigned int clearance_field_size_x_{0};
   unsigned int clearance_field_size_y_{0};
   double clearance_field_origin_x_{0.0};
   double clearance_field_origin_y_{0.0};
   double clearance_field_resolution_{0.0};
-  bool clearance_field_unknown_is_obstacle_{false};
-  const nav2_costmap_2d::Costmap2D * clearance_field_costmap_{nullptr};
   unsigned int clearance_field_builds_{0};
   // Outline sample offsets per heading bin, in cells, and what they were built from
   std::vector<std::vector<std::pair<float, float>>> outline_offsets_;
+  // Per footprint edge, the same for every bin: its first sample (its start vertex), its
+  // number of samples, and its length in cells
+  struct OutlineEdge
+  {
+    size_t first;
+    size_t samples;
+    float length_cells;
+  };
+  std::vector<OutlineEdge> outline_edges_;
+  mutable std::vector<float> outline_vertex_scratch_;
   nav2_costmap_2d::Footprint outline_footprint_;
   double outline_resolution_{0.0};
   // Largest outline sample distance from the pose, in metres

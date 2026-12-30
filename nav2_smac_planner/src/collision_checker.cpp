@@ -16,7 +16,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstring>
 #include <limits>
 #include <utility>
 #include <vector>
@@ -280,22 +279,26 @@ namespace
 // the lower envelope of the parabolas f[q] + (x - q)^2. h(dx) + h(dy) is the squared distance
 // from a cell centre to a whole cell (a square), so the two passes give the exact distance to
 // the nearest obstacle cell's edge.
-// f: input, d: output, both of n values spaced one unit apart; v and z are scratch space of
-// n and n + 1 values.
+// f: input, d: output, both of n values spaced one unit apart, in float: the squared
+// distances are whole or quarter cells squared, exact in float below 2^22 cells squared
+// (about 2000 cells); the far value stays finite. The parabola intersections z are computed
+// in double. v and z are scratch space of n and n + 1 values.
 void squaredEdgeDistanceTransform1D(
-  const double * f, double * d, const int n, std::vector<int> & v, std::vector<double> & z)
+  const float * f, float * d, const int n, std::vector<int> & v, std::vector<double> & z)
 {
+  const auto intersection = [f](const int q, const int p) {
+      return ((static_cast<double>(f[q]) + static_cast<double>(q) * q) -
+             (static_cast<double>(f[p]) + static_cast<double>(p) * p)) / (2.0 * q - 2.0 * p);
+    };
   int k = 0;
   v[0] = 0;
   z[0] = -std::numeric_limits<double>::infinity();
   z[1] = std::numeric_limits<double>::infinity();
   for (int q = 1; q < n; q++) {
-    double s = ((f[q] + static_cast<double>(q) * q) -
-      (f[v[k]] + static_cast<double>(v[k]) * v[k])) / (2.0 * q - 2.0 * v[k]);
+    double s = intersection(q, v[k]);
     while (s <= z[k]) {
       k--;
-      s = ((f[q] + static_cast<double>(q) * q) -
-        (f[v[k]] + static_cast<double>(v[k]) * v[k])) / (2.0 * q - 2.0 * v[k]);
+      s = intersection(q, v[k]);
     }
     k++;
     v[k] = q;
@@ -316,9 +319,10 @@ void squaredEdgeDistanceTransform1D(
     }
     const double off_below = below - static_cast<double>(v[lower]);
     const double off_above = above - static_cast<double>(v[upper]);
-    d[q] = std::min(
-      f[q], std::min(
-        off_below * off_below + f[v[lower]], off_above * off_above + f[v[upper]]));
+    d[q] = static_cast<float>(
+      std::min(
+        static_cast<double>(f[q]), std::min(
+          off_below * off_below + f[v[lower]], off_above * off_above + f[v[upper]])));
   }
 }
 
@@ -333,6 +337,7 @@ void GridCollisionChecker::buildOutlineOffsets()
     return;
   }
   outline_offsets_.clear();
+  outline_edges_.clear();
   outline_radius_m_ = 0.0;
   outline_footprint_ = unoriented_footprint_;
   outline_resolution_ = resolution;
@@ -351,6 +356,8 @@ void GridCollisionChecker::buildOutlineOffsets()
     const double length = std::hypot(b.x - a.x, b.y - a.y);
     const unsigned int steps = std::max(
       1u, static_cast<unsigned int>(std::ceil(length / resolution)));
+    // Samples [first, first + steps) of this edge; its end vertex is the next edge's first
+    outline_edges_.push_back({outline.size(), steps, static_cast<float>(length / resolution)});
     for (unsigned int s = 0; s != steps; s++) {
       const double t = static_cast<double>(s) / static_cast<double>(steps);
       outline.emplace_back(a.x + t * (b.x - a.x), a.y + t * (b.y - a.y));
@@ -382,60 +389,72 @@ void GridCollisionChecker::rebuildClearanceField(const bool traverse_unknown)
   const unsigned int size_y = costmap_->getSizeInCellsY();
   const size_t cells = static_cast<size_t>(size_x) * size_y;
   const unsigned char * char_map = costmap_->getCharMap();
+  const double resolution = costmap_->getResolution();
 
-  clearance_field_source_.assign(char_map, char_map + cells);
+  // Nothing is kept until the whole build has succeeded: if an allocation throws, the cache
+  // stays invalid and the next plan rebuilds it.
+  clearance_field_valid_ = false;
+
+  // Obstacles are lethal cells, and unknown cells when unknown space may not be traversed
+  // (as the footprint test treats them then). Inflated cells are not obstacles.
+  std::vector<unsigned char> mask(cells);
+  bool any_obstacle = false;
+  for (size_t i = 0; i != cells; i++) {
+    mask[i] = isClearanceObstacle(char_map[i], traverse_unknown) ? 1 : 0;
+    any_obstacle = any_obstacle || mask[i];
+  }
+
+  std::vector<float> field;
+  if (any_obstacle) {
+    // Exact squared distance from each cell centre to the nearest obstacle cell's edge (the
+    // nearest point of that cell's square), in cells: along y, then along x
+    const float far = std::numeric_limits<float>::max() / 4.0f;
+    std::vector<float> squared(cells);
+    for (size_t i = 0; i != cells; i++) {
+      squared[i] = mask[i] ? 0.0f : far;
+    }
+    const unsigned int longest = std::max(size_x, size_y);
+    std::vector<float> f(longest), d(longest);
+    std::vector<double> z(longest + 1);
+    std::vector<int> v(longest);
+    for (unsigned int x = 0; x != size_x; x++) {
+      for (unsigned int y = 0; y != size_y; y++) {
+        f[y] = squared[static_cast<size_t>(y) * size_x + x];
+      }
+      squaredEdgeDistanceTransform1D(f.data(), d.data(), static_cast<int>(size_y), v, z);
+      for (unsigned int y = 0; y != size_y; y++) {
+        squared[static_cast<size_t>(y) * size_x + x] = d[y];
+      }
+    }
+    field.resize(cells);
+    for (unsigned int y = 0; y != size_y; y++) {
+      const float * row = squared.data() + static_cast<size_t>(y) * size_x;
+      squaredEdgeDistanceTransform1D(row, d.data(), static_cast<int>(size_x), v, z);
+      for (unsigned int x = 0; x != size_x; x++) {
+        field[static_cast<size_t>(y) * size_x + x] =
+          static_cast<float>(std::sqrt(static_cast<double>(d[x])) * resolution);
+      }
+    }
+  }
+  // An empty field means nothing to be near: every pose reads free
+
+  // Commit
+  clearance_field_.swap(field);
+  clearance_field_mask_.swap(mask);
   clearance_field_size_x_ = size_x;
   clearance_field_size_y_ = size_y;
   clearance_field_origin_x_ = costmap_->getOriginX();
   clearance_field_origin_y_ = costmap_->getOriginY();
-  clearance_field_resolution_ = costmap_->getResolution();
-  clearance_field_unknown_is_obstacle_ = !traverse_unknown;
-  clearance_field_costmap_ = costmap_;
-  clearance_field_valid_ = true;
+  clearance_field_resolution_ = resolution;
   clearance_field_builds_++;
+  clearance_field_valid_ = true;
+}
 
-  // Obstacles are lethal cells, and unknown cells when unknown space may not be traversed
-  // (as the footprint test treats them then). Inflated cells are not obstacles.
-  bool any_obstacle = false;
-  const double far = std::numeric_limits<double>::max() / 4.0;
-  std::vector<double> squared(cells);
-  for (size_t i = 0; i != cells; i++) {
-    const unsigned char cost = char_map[i];
-    const bool obstacle = cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
-      (cost == nav2_costmap_2d::NO_INFORMATION && !traverse_unknown);
-    squared[i] = obstacle ? 0.0 : far;
-    any_obstacle = any_obstacle || obstacle;
-  }
-  if (!any_obstacle || cells == 0) {
-    // Nothing to be near: every pose reads free
-    clearance_field_.clear();
-    return;
-  }
-
-  // Exact squared distance from each cell centre to the nearest obstacle cell's edge (the
-  // nearest point of that cell's square), in cells: along y, then along x
-  const unsigned int longest = std::max(size_x, size_y);
-  std::vector<double> f(longest), d(longest), z(longest + 1);
-  std::vector<int> v(longest);
-  for (unsigned int x = 0; x != size_x; x++) {
-    for (unsigned int y = 0; y != size_y; y++) {
-      f[y] = squared[static_cast<size_t>(y) * size_x + x];
-    }
-    squaredEdgeDistanceTransform1D(f.data(), d.data(), static_cast<int>(size_y), v, z);
-    for (unsigned int y = 0; y != size_y; y++) {
-      squared[static_cast<size_t>(y) * size_x + x] = d[y];
-    }
-  }
-  clearance_field_.resize(cells);
-  const double resolution = clearance_field_resolution_;
-  for (unsigned int y = 0; y != size_y; y++) {
-    double * row = squared.data() + static_cast<size_t>(y) * size_x;
-    squaredEdgeDistanceTransform1D(row, d.data(), static_cast<int>(size_x), v, z);
-    for (unsigned int x = 0; x != size_x; x++) {
-      clearance_field_[static_cast<size_t>(y) * size_x + x] =
-        static_cast<float>(std::sqrt(d[x]) * resolution);
-    }
-  }
+bool GridCollisionChecker::isClearanceObstacle(
+  const unsigned char cost, const bool traverse_unknown)
+{
+  return cost == nav2_costmap_2d::LETHAL_OBSTACLE ||
+         (cost == nav2_costmap_2d::NO_INFORMATION && !traverse_unknown);
 }
 
 void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unknown)
@@ -477,29 +496,37 @@ void GridCollisionChecker::prepareFootprintClearanceCost(const bool traverse_unk
   clearance_cutoff_m_ = static_cast<float>(cutoff);
   // No outline sample is farther from the pose than the circumscribed radius, so a pose
   // farther than that plus the cutoff from every obstacle has no outline sample inside the
-  // cutoff. The field is read bilinearly, which can be off from the exact distance by up to
-  // half a cell diagonal at each of the two reads: sqrt(2) cells of slack keeps the skip from
-  // dropping a pose whose outline reads inside the cutoff.
+  // cutoff. The field is exact at cell centres but read bilinearly between them, which can be
+  // off from the exact distance by up to half a cell diagonal (about 0.71 cell) at each of the
+  // two reads: sqrt(2) cells of slack keeps the skip from dropping a pose whose outline reads
+  // inside the cutoff.
   const double circumscribed = std::max(layered->getCircumscribedRadius(), outline_radius_m_);
   clearance_gate_m_ = static_cast<float>(
     circumscribed + cutoff + std::sqrt(2.0) * costmap_->getResolution());
 
-  // The costmap has no update stamp: compare the cells and the grid with the copy the field
-  // was built from, and rebuild on any difference. Also rebuild when the unknown rule changes
-  // (allow_unknown) and when the searched costmap is another object (setCostmap(), e.g. a
-  // re-created downsampler), even with equal contents.
+  // The costmap has no update stamp. The field depends only on which cells are obstacles
+  // (lethal, and unknown when not traversable) and on the grid: compare that obstacle mask,
+  // the size, origin and resolution with what the field was built from, and rebuild on any
+  // difference. A change of the unknown rule (allow_unknown) changes the mask where there are
+  // unknown cells. A re-created downsampled costmap with the same obstacles needs no rebuild.
   const unsigned int size_x = costmap_->getSizeInCellsX();
   const unsigned int size_y = costmap_->getSizeInCellsY();
   const size_t cells = static_cast<size_t>(size_x) * size_y;
-  const bool same = clearance_field_valid_ &&
+  bool same = clearance_field_valid_ &&
     clearance_field_size_x_ == size_x && clearance_field_size_y_ == size_y &&
     clearance_field_origin_x_ == costmap_->getOriginX() &&
     clearance_field_origin_y_ == costmap_->getOriginY() &&
     clearance_field_resolution_ == costmap_->getResolution() &&
-    clearance_field_unknown_is_obstacle_ == !traverse_unknown &&
-    clearance_field_costmap_ == costmap_ &&
-    clearance_field_source_.size() == cells &&
-    (cells == 0 || std::memcmp(clearance_field_source_.data(), costmap_->getCharMap(), cells) == 0);
+    clearance_field_mask_.size() == cells;
+  if (same) {
+    const unsigned char * char_map = costmap_->getCharMap();
+    for (size_t i = 0; i != cells; i++) {
+      if (clearance_field_mask_[i] != (isClearanceObstacle(char_map[i], traverse_unknown) ? 1 : 0)) {
+        same = false;
+        break;
+      }
+    }
+  }
   if (!same) {
     rebuildClearanceField(traverse_unknown);
   }
@@ -514,6 +541,10 @@ float GridCollisionChecker::getClearanceDistance(const float & x, const float & 
   }
   const unsigned int size_x = clearance_field_size_x_;
   const unsigned int size_y = clearance_field_size_y_;
+  // The field must match the grid it is indexed with
+  if (clearance_field_.size() != static_cast<size_t>(size_x) * size_y) {
+    return infinity;
+  }
   // Off the map: free. Validity treats such poses through the footprint test, unchanged.
   if (!std::isfinite(x) || !std::isfinite(y) || x < 0.0f || y < 0.0f ||
     x >= static_cast<float>(size_x) || y >= static_cast<float>(size_y))
@@ -546,8 +577,35 @@ float GridCollisionChecker::getOutlineClearance(
   if (num_bins == 0 || !std::isfinite(angle_bin)) {
     return minimum;
   }
-  for (const auto & offset : outline_offsets_[nearestBin(angle_bin, num_bins)]) {
-    minimum = std::min(minimum, getClearanceDistance(x + offset.first, y + offset.second));
+  const auto & offsets = outline_offsets_[nearestBin(angle_bin, num_bins)];
+  const size_t count = offsets.size();
+  const auto read = [&](size_t i) {
+      return getClearanceDistance(x + offsets[i].first, y + offsets[i].second);
+    };
+  // Vertices first. The bilinear read changes by at most 1 m per metre along each axis, so by
+  // at most sqrt(2) per unit length along an edge: no sample of an edge of length L reads
+  // below min(its vertices) - sqrt(2) * L / 2. An edge whose bound is not below the minimum
+  // found so far cannot lower it, and is skipped; the result is the same as reading every
+  // sample. An edge with an off-map vertex (+infinity) gets no bound.
+  std::vector<float> & vertex = outline_vertex_scratch_;
+  vertex.resize(outline_edges_.size());
+  for (size_t e = 0; e != outline_edges_.size(); e++) {
+    vertex[e] = read(outline_edges_[e].first);
+    minimum = std::min(minimum, vertex[e]);
+  }
+  const float half_sqrt2_cell =
+    static_cast<float>(std::sqrt(2.0) / 2.0 * clearance_field_resolution_);
+  for (size_t e = 0; e != outline_edges_.size(); e++) {
+    const OutlineEdge & edge = outline_edges_[e];
+    const float end = vertex[(e + 1) % outline_edges_.size()];
+    if (std::isfinite(vertex[e]) && std::isfinite(end) &&
+      std::min(vertex[e], end) - half_sqrt2_cell * edge.length_cells >= minimum)
+    {
+      continue;
+    }
+    for (size_t i = edge.first + 1; i < edge.first + edge.samples && i < count; i++) {
+      minimum = std::min(minimum, read(i));
+    }
   }
   return minimum;
 }

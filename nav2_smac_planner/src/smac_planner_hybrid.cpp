@@ -191,9 +191,11 @@ void SmacPlannerHybrid::configure(
   // the inflation layer's curve applied to the clearance of the padded footprint outline, so
   // the cost sees which way the robot faces. Validity is unchanged. The curve's scaling
   // factor and cutoff (inflation radius minus inscribed radius) are read from the planner
-  // costmap's inflation layer on every plan. analytic_expansion_max_cost compares this cost
-  // when it is on: a max cost below 252 then refuses shots that pass with the outline near a
-  // wall, not only those with the pose cell near one.
+  // costmap's inflation layer on every plan. When it is on, analytic_expansion_max_cost
+  // compares this cost, so a max cost below 252 counts samples that pass with the outline
+  // near a wall, not only those with the pose cell near one. With
+  // analytic_expansion_max_cost_override true, a shot over the max cost is still accepted
+  // when its length is under 2 * pi * minimum_turning_radius: only longer shots are refused.
   nav2_util::declare_parameter_if_not_declared(
     node, name + ".footprint_clearance_cost", rclcpp::ParameterValue(false));
   node->get_parameter(

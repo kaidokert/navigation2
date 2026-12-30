@@ -28,6 +28,8 @@
 #include <mutex>
 #include <ostream>
 #include <regex>
+#include <limits>
+#include <tuple>
 
 #ifndef _WIN32
 #include <unistd.h>
@@ -151,6 +153,158 @@ public:
   bool option() const {return _search_info.footprint_clearance_cost;}
   bool active() const {return _collision_checker.footprintClearanceCostActive();}
 };
+
+struct ClearanceRun
+{
+  double off;
+  double on;
+  bool differ;
+  bool repeat_equal;
+};
+
+// A course past a block's corner through SmacPlannerHybrid::createPlan, option on (set at
+// configure), then off, then on again. Returns the smallest outline clearance to the block
+// (distance from the densely sampled padded outline to the block cells' squares) of the off
+// and on plans. The block is lethal with its inflation, or unknown with allow_unknown false.
+ClearanceRun planPastBlock(const std::string & name, bool downsample, bool unknown_block)
+{
+  const double res = 0.02;
+  auto node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(name);
+  auto costmap_ros = std::make_shared<nav2_costmap_2d::Costmap2DROS>(
+    name + "_costmap", "", name + "_costmap", true);
+  costmap_ros->set_parameter(
+    rclcpp::Parameter("plugins", std::vector<std::string>{"inflation_layer"}));
+  costmap_ros->declare_parameter(
+    "inflation_layer.plugin", std::string("nav2_costmap_2d::InflationLayer"));
+  costmap_ros->declare_parameter("inflation_layer.inflation_radius", 0.38);
+  costmap_ros->declare_parameter("inflation_layer.cost_scaling_factor", 2.5);
+  costmap_ros->set_parameter(
+    rclcpp::Parameter(
+      "footprint",
+      std::string("[[0.276,0.151],[0.276,-0.151],[-0.050,-0.151],[-0.050,0.151]]")));
+  costmap_ros->set_parameter(rclcpp::Parameter("footprint_padding", 0.02));
+  EXPECT_EQ(
+    costmap_ros->on_configure(rclcpp_lifecycle::State()),
+    nav2_util::CallbackReturn::SUCCESS);
+  costmap_ros->pause();
+  costmap_ros->getLayeredCostmap()->resizeMap(160, 100, res, 0.0, 0.0);
+  auto * costmap = costmap_ros->getCostmap();
+  const auto inflation = nav2_costmap_2d::InflationLayer::getInflationLayer(costmap_ros);
+  const unsigned int x0 = 70, x1 = 90, y0 = 40, y1 = 70;
+  for (unsigned int x = 0; x != 160; x++) {
+    for (unsigned int y = 0; y != 100; y++) {
+      const double dx = x < x0 ? x0 - x : (x > x1 ? x - x1 : 0.0);
+      const double dy = y < y0 ? y0 - y : (y > y1 ? y - y1 : 0.0);
+      const double cells = std::hypot(dx, dy);
+      unsigned char cost = nav2_costmap_2d::FREE_SPACE;
+      if (cells == 0.0) {
+        cost = unknown_block ? nav2_costmap_2d::NO_INFORMATION : nav2_costmap_2d::LETHAL_OBSTACLE;
+      } else if (!unknown_block && cells * res <= inflation->getInflationRadius()) {
+        cost = inflation->computeCost(cells);
+      }
+      costmap->setCost(x, y, cost);
+    }
+  }
+
+  node->declare_parameter("test.footprint_clearance_cost", true);
+  node->declare_parameter("test.allow_unknown", !unknown_block);
+  node->declare_parameter("test.downsample_costmap", downsample);
+  node->declare_parameter("test.downsampling_factor", 2);
+  node->declare_parameter("test.motion_model_for_search", std::string("DUBIN"));
+  node->declare_parameter("test.minimum_turning_radius", 0.4);
+  node->declare_parameter("test.analytic_expansion_max_length", 0.2);
+  node->declare_parameter("test.cost_penalty", 2.0);
+  node->declare_parameter("test.non_straight_penalty", 1.05);
+  node->declare_parameter("test.change_penalty", 0.0);
+  node->declare_parameter("test.lookup_table_size", 5.0);
+  node->declare_parameter("test.smooth_path", false);
+
+  auto planner = std::make_unique<ClearancePlanner>();
+  planner->configure(node, "test", nullptr, costmap_ros);
+  planner->activate();
+
+  geometry_msgs::msg::PoseStamped start, goal;
+  start.header.frame_id = "map";
+  start.pose.position.x = 15.5 * res;
+  start.pose.position.y = 30.5 * res;
+  start.pose.orientation.w = 1.0;
+  goal = start;
+  goal.pose.position.x = 135.5 * res;
+  auto no_cancel = []() {return false;};
+
+  const auto footprint = costmap_ros->getRobotFootprint();
+  auto clearance = [&](const nav_msgs::msg::Path & plan) {
+      double best = std::numeric_limits<double>::infinity();
+      for (const auto & pose : plan.poses) {
+        const double yaw = tf2::getYaw(pose.pose.orientation);
+        const double c = std::cos(yaw), s = std::sin(yaw);
+        for (size_t i = 0; i != footprint.size(); i++) {
+          const auto & a = footprint[i];
+          const auto & b = footprint[(i + 1) % footprint.size()];
+          for (int k = 0; k != 40; k++) {
+            const double t = k / 40.0;
+            const double px = a.x + t * (b.x - a.x), py = a.y + t * (b.y - a.y);
+            const double wx = pose.pose.position.x + px * c - py * s;
+            const double wy = pose.pose.position.y + px * s + py * c;
+            const double dx = std::max({x0 * res - wx, 0.0, wx - (x1 + 1) * res});
+            const double dy = std::max({y0 * res - wy, 0.0, wy - (y1 + 1) * res});
+            best = std::min(best, std::hypot(dx, dy));
+          }
+        }
+      }
+      return best;
+    };
+
+  ClearanceRun run{};
+  const auto plan_on = planner->createPlan(start, goal, no_cancel);
+  EXPECT_TRUE(planner->active());
+  EXPECT_TRUE(
+    node->set_parameters_atomically(
+      {rclcpp::Parameter("test.footprint_clearance_cost", false)}).successful);
+  const auto plan_off = planner->createPlan(start, goal, no_cancel);
+  EXPECT_FALSE(planner->active());
+  EXPECT_TRUE(
+    node->set_parameters_atomically(
+      {rclcpp::Parameter("test.footprint_clearance_cost", true)}).successful);
+  const auto plan_on_again = planner->createPlan(start, goal, no_cancel);
+
+  run.off = clearance(plan_off);
+  run.on = clearance(plan_on);
+  run.differ = plan_on.poses.size() != plan_off.poses.size();
+  for (size_t i = 0; !run.differ && i != plan_on.poses.size(); i++) {
+    run.differ = !(plan_on.poses[i].pose == plan_off.poses[i].pose);
+  }
+  run.repeat_equal = plan_on_again.poses.size() == plan_on.poses.size();
+  for (size_t i = 0; run.repeat_equal && i != plan_on.poses.size(); i++) {
+    run.repeat_equal = plan_on_again.poses[i].pose == plan_on.poses[i].pose;
+  }
+  std::printf(
+    "%s: outline clearance to the block off %.4f m, on %.4f m (%zu / %zu poses)\n",
+    name.c_str(), run.off, run.on, plan_off.poses.size(), plan_on.poses.size());
+
+  planner->deactivate();
+  planner->cleanup();
+  planner.reset();
+  costmap_ros->on_cleanup(rclcpp_lifecycle::State());
+  return run;
+}
+
+// createPlan wiring: with the option on the plan past a block keeps more outline clearance
+// than with it off; also on a downsampled grid, and with an unknown block that only counts
+// when allow_unknown is false (the checker must get traverse_unknown = allow_unknown)
+TEST(SmacTest, footprint_clearance_cost_changes_the_plan_through_create_plan)
+{
+  for (const auto & c : std::vector<std::tuple<std::string, bool, bool>>{
+      {"clearance_full", false, false},
+      {"clearance_downsampled", true, false},
+      {"clearance_unknown", false, true}})
+  {
+    const auto run = planPastBlock(std::get<0>(c), std::get<1>(c), std::get<2>(c));
+    EXPECT_TRUE(run.differ) << std::get<0>(c);
+    EXPECT_GT(run.on, run.off + 0.02) << std::get<0>(c);
+    EXPECT_TRUE(run.repeat_equal) << std::get<0>(c);
+  }
+}
 
 // footprint_clearance_cost: declared false, carried to the collision checker on every plan,
 // changed by the dynamic parameter callback; a plan after on and off again is today's plan
