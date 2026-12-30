@@ -25,6 +25,7 @@
 #include "nav2_costmap_2d/inflation_layer.hpp"
 #include "nav2_mppi_controller/critic_function.hpp"
 #include "nav2_mppi_controller/models/state.hpp"
+#include "nav2_mppi_controller/tools/clearance_field.hpp"
 #include "nav2_mppi_controller/tools/utils.hpp"
 
 namespace mppi::critics
@@ -113,6 +114,19 @@ protected:
   double lineCostCached(
     unsigned int x0, unsigned int x1, unsigned int y0, unsigned int y1) const;
 
+  /**
+    * @brief Apply a request for margin_from_true_clearance
+    * @param requested Requested value
+    * @param source "configure" or "runtime", for the refusal warning
+    * @return The value kept: false when the request is refused
+    */
+  bool acceptTrueClearanceMargin(bool requested, const char * source) const;
+
+  /**
+    * @brief Whether the margin reads the true outline clearance on this score cycle
+    */
+  bool trueClearanceMarginActive() const;
+
 protected:
   nav2_costmap_2d::FootprintCollisionChecker<nav2_costmap_2d::Costmap2D *>
   collision_checker_{nullptr};
@@ -156,6 +170,15 @@ protected:
   bool prefilter_ready_{false};
   bool cache_built_once_{false};
   bool score_cache_active_{false};
+
+  // margin_from_true_clearance: for poses whose footprint cost is INSCRIBED (253), the
+  // collision_margin_distance term reads the padded outline's exact clearance to the obstacle
+  // cell squares instead of the cost-derived distance (which is the inscribed radius for every
+  // such pose). Repulsion and every other pose keep the cost-derived distance.
+  bool margin_from_true_clearance_{false};
+  // Whether this score cycle's cache built the clearance field (prepareScoreCache).
+  bool clearance_field_ready_{false};
+  mppi::ClearanceField clearance_field_;
 };
 
 }  // namespace mppi::critics

@@ -61,6 +61,20 @@ void ObstaclesCritic::initialize()
   getParam(goal_truncation_distance_, "goal_truncation_distance", 0.0f);
   getParam(inflation_layer_name_, "inflation_layer_name", std::string(""));
 
+  // Dynamic, with its own callback: a refused request keeps the option off.
+  bool true_clearance_requested = false;
+  getParam(
+    true_clearance_requested, "margin_from_true_clearance", false, ParameterType::Static);
+  margin_from_true_clearance_ =
+    acceptTrueClearanceMargin(true_clearance_requested, "configure");
+  parameters_handler_->addDynamicParamCallback(
+    name_ + ".margin_from_true_clearance",
+    [this](const rclcpp::Parameter & parameter) {
+      margin_from_true_clearance_ = acceptTrueClearanceMargin(parameter.as_bool(), "runtime");
+      // Rebuild the score cache, and with it the clearance field, on the next score().
+      cache_built_once_ = false;
+    });
+
   if (goal_truncation_distance_ > 0.0f) {
     RCLCPP_WARN(
       logger_, "goal_truncation_distance is ignored: collision checking covers the full rollout");
@@ -105,6 +119,41 @@ void ObstaclesCritic::initialize()
     power_, critical_weight_, repulsion_weight_,
     (consider_footprint_ || collision_check_footprint_only_) ?
     "footprint" : "circular");
+}
+
+/**
+ * @brief Accept or refuse a margin_from_true_clearance request
+ * @param requested Requested value
+ * @param source Where the request came from, for the warning
+ * @return The value kept; a refused request keeps the option off
+ */
+bool ObstaclesCritic::acceptTrueClearanceMargin(bool requested, const char * source) const
+{
+  if (!requested) {
+    return false;
+  }
+  // Inscribed (253) poses reach the margin only when the footprint cost is the soft cost
+  // (consider_footprint) and the hard check is the footprint perimeter.
+  if (!consider_footprint_ || !collision_check_footprint_only_) {
+    RCLCPP_WARN(
+      logger_,
+      "%s.margin_from_true_clearance refused at %s: it needs consider_footprint and "
+      "collision_check_footprint_only both true (they are %s and %s). Keeping it off.",
+      name_.c_str(), source, consider_footprint_ ? "true" : "false",
+      collision_check_footprint_only_ ? "true" : "false");
+    return false;
+  }
+  return true;
+}
+
+/**
+ * @brief Whether the margin reads the true outline clearance on this score cycle
+ * @return true if the option is on, its preconditions hold and a margin is set
+ */
+bool ObstaclesCritic::trueClearanceMarginActive() const
+{
+  return margin_from_true_clearance_ && consider_footprint_ &&
+         collision_check_footprint_only_ && collision_margin_distance_ > 0.0f;
 }
 
 /**
@@ -236,6 +285,7 @@ void ObstaclesCritic::prepareScoreCache()
 {
   ++prepare_score_cache_count_;
   cache_built_once_ = false;
+  clearance_field_ready_ = false;
   cached_is_tracking_unknown_ =
     costmap_ros_->getLayeredCostmap()->isTrackingUnknown();
 
@@ -269,6 +319,16 @@ void ObstaclesCritic::prepareScoreCache()
   cached_footprint_ = getLatestFootprint();
   if (cached_footprint_.empty() || costmap_ == nullptr) {
     return;
+  }
+
+  if (trueClearanceMarginActive()) {
+    // Rebuilt only when size, resolution, origin or the obstacle mask changed. Obstacles are
+    // what inCollision() treats as a collision: LETHAL, plus NO_INFORMATION when unknown space
+    // is not tracked (INSCRIBED is never one: the option requires consider_footprint).
+    clearance_field_.update(
+      cached_char_map_, prefilter_size_x_, prefilter_size_y_, cached_resolution_,
+      cached_origin_x_, cached_origin_y_, !cached_is_tracking_unknown_);
+    clearance_field_ready_ = clearance_field_.valid();
   }
 
   if (!collision_check_footprint_only_ && possible_collision_cost_ >= 1.0f) {
@@ -419,6 +479,7 @@ void ObstaclesCritic::score(CriticData & data)
   auto && repulsive_cost = xt::xtensor<float, 1>::from_shape({data.costs.shape(0)});
 
   const size_t traj_len = data.trajectories.x.shape(1);
+  const bool true_clearance_margin = clearance_field_ready_ && trueClearanceMarginActive();
   bool all_trajectories_collide = true;
   for (size_t i = 0; i < data.trajectories.x.shape(0); ++i) {
     bool trajectory_collide = false;
@@ -446,9 +507,22 @@ void ObstaclesCritic::score(CriticData & data)
 
       const float dist_to_obj = distanceToObstacle(pose_cost);
 
+      // Every footprint cost of INSCRIBED reads as the inscribed radius. With
+      // margin_from_true_clearance the margin reads the outline's exact clearance there
+      // (capped at the margin, which is all the term uses). Repulsion is unchanged.
+      float margin_dist = dist_to_obj;
+      if (true_clearance_margin && pose_cost.using_footprint &&
+        pose_cost.cost == static_cast<float>(nav2_costmap_2d::INSCRIBED_INFLATED_OBSTACLE))
+      {
+        margin_dist = clearance_field_.outlineClearance(
+          cached_footprint_, static_cast<double>(traj.x(i, j)),
+          static_cast<double>(traj.y(i, j)), static_cast<double>(traj.yaws(i, j)),
+          collision_margin_distance_);
+      }
+
       // Let near-collision trajectory points be punished severely
-      if (dist_to_obj < collision_margin_distance_) {
-        traj_cost += (collision_margin_distance_ - dist_to_obj);
+      if (margin_dist < collision_margin_distance_) {
+        traj_cost += (collision_margin_distance_ - margin_dist);
       }
 
       // Generally prefer trajectories further from obstacles
