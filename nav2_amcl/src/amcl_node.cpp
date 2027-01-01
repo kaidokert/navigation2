@@ -240,21 +240,26 @@ AmclNode::AmclNode(const rclcpp::NodeOptions & options)
       false),
     "Downsample the free space used by the Pose Generator. Use it with large maps to save memory");
 
-  // GENERIC: a map-message convention, not a robot, room or map property.
-  // nav_msgs/MapMetaData defines info.origin as the lower-left CORNER of cell (0, 0), so the
-  // centre of cell i is at origin + (i + 0.5) * resolution, as nav2_map_server and
-  // nav2_costmap_2d read it. Upstream AMCL (1.3.14 and earlier) reads info.origin as the
-  // CENTRE of cell (0, 0), which shifts its map half a cell towards -x and -y against the
-  // costmaps. true: corner convention (matches the message definition and the costmaps).
-  // false (default): the upstream centre convention, bit for bit.
-  // Read at configure; the map is converted only when it is received, so changes while
-  // active are rejected.
+  // GENERIC: it picks which consumers' cell convention AMCL shares; it is not fitted to a
+  // robot, room or map.
+  // true: AMCL reads info.origin as the corner of cell (0, 0), the same as nav2_costmap_2d
+  //   and other map_server consumers, so AMCL and the costmaps share one map frame.
+  // false (default, upstream 1.3.14 bit for bit): AMCL reads info.origin as the centre of
+  //   cell (0, 0). That is Karto/slam_toolbox's convention (Karto WorldToGrid rounds); on
+  //   such maps AMCL's map frame is then half a cell from the costmaps' frame.
+  // With true on a slam_toolbox map, AMCL and the costmaps agree and the whole map frame sits
+  // half a cell from Karto's: poses stored in map coordinates (docks, course points) move by
+  // at most res / 2 per axis relative to the walls' true positions.
+  // Read-only: set at launch (params file or override), read at configure. The map is
+  // converted only on receipt, so a later change would split the parameter from the live map.
   add_parameter(
     "map_origin_is_cell_corner", rclcpp::ParameterValue(false),
-    "GENERIC. true: read the map's info.origin as the lower-left corner of cell (0, 0), as "
-    "nav_msgs/MapMetaData defines it and the costmaps read it. false: read it as the centre "
-    "of cell (0, 0), as upstream AMCL does (half a cell off). Read at configure; runtime "
-    "changes are rejected");
+    "GENERIC (picks the cell convention AMCL shares, not a fitted value). true: info.origin "
+    "is the corner of cell (0, 0), as nav2_costmap_2d and map_server consumers read it, so "
+    "AMCL and the costmaps share one frame. false (default, upstream): info.origin is the "
+    "centre of cell (0, 0), Karto/slam_toolbox's convention; the map frame is then half a "
+    "cell from the costmaps'. Read-only: set at launch",
+    "", true);
 }
 
 AmclNode::~AmclNode()
@@ -1208,22 +1213,6 @@ AmclNode::dynamicParametersCallback(
   bool reinit_laser = false;
   bool reinit_map = false;
 
-  // The map is converted with this convention only when it is received, so a runtime change
-  // would leave the live map in the old convention while the parameter reads the new one.
-  // Reject the whole request before any other parameter in it is applied.
-  for (const auto & parameter : parameters) {
-    if (parameter.get_name() == "map_origin_is_cell_corner" &&
-      (parameter.get_type() != ParameterType::PARAMETER_BOOL ||
-      parameter.as_bool() != map_origin_is_cell_corner_))
-    {
-      result.successful = false;
-      result.reason =
-        "map_origin_is_cell_corner is read at configure and cannot be changed at runtime";
-      RCLCPP_WARN(get_logger(), "%s", result.reason.c_str());
-      return result;
-    }
-  }
-
   for (auto parameter : parameters) {
     const auto & param_type = parameter.get_type();
     const auto & param_name = parameter.get_name();
@@ -1528,12 +1517,12 @@ AmclNode::convertMap(const nav_msgs::msg::OccupancyGrid & map_msg)
   map->scale = map_msg.info.resolution;
   // map_t keeps the world position of the centre of cell size / 2 (MAP_WXGX, MAP_GXWX).
   if (map_origin_is_cell_corner_) {
-    // nav_msgs/MapMetaData: info.origin is the lower-left CORNER of cell (0, 0), so the centre
-    // of cell i is at origin + (i + 0.5) * resolution (as in map_server and costmap_2d).
+    // info.origin is the CORNER of cell (0, 0): the centre of cell i is at
+    // origin + (i + 0.5) * resolution, the same frame as nav2_costmap_2d.
     map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2 + 0.5) * map->scale;
     map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2 + 0.5) * map->scale;
   } else {
-    // Upstream: info.origin read as the centre of cell (0, 0).
+    // Upstream: info.origin is the CENTRE of cell (0, 0) (Karto/slam_toolbox's convention).
     map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2) * map->scale;
     map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2) * map->scale;
   }

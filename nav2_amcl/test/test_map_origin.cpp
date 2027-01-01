@@ -13,12 +13,15 @@
 // limitations under the License.
 
 #include <cmath>
+#include <cstdio>
+#include <fstream>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "gtest/gtest.h"
+#include "lifecycle_msgs/msg/state.hpp"
 #include "nav_msgs/msg/occupancy_grid.hpp"
 #include "nav2_amcl/amcl_node.hpp"
 #include "nav2_amcl/map/map.hpp"
@@ -32,9 +35,10 @@ public:
 };
 RclCppFixture g_rclcppfixture;
 
-// Exposes the protected pieces under test. No lifecycle transition and no ROS graph traffic:
-// readParameters() is the parameter read on_configure() does (initParameters), convert() is
-// the conversion mapReceived() does, setParameters() is the callback installed on activate.
+// Exposes the protected pieces under test. readParameters() is the parameter read
+// on_configure() does (initParameters); convert() is the conversion mapReceived() does.
+// The math tests use these without a lifecycle transition; the parameter tests below run the
+// real lifecycle (configure / activate / deactivate / cleanup) with no other node involved.
 class AmclNodeShim : public nav2_amcl::AmclNode
 {
 public:
@@ -42,13 +46,13 @@ public:
   : nav2_amcl::AmclNode(options) {}
   void readParameters() {initParameters();}
   map_t * convert(const nav_msgs::msg::OccupancyGrid & msg) {return convertMap(msg);}
-  rcl_interfaces::msg::SetParametersResult setParameters(
-    const std::vector<rclcpp::Parameter> & parameters)
-  {
-    return dynamicParametersCallback(parameters);
-  }
   bool cornerConvention() const {return map_origin_is_cell_corner_;}
-  double alpha1() const {return alpha1_;}
+  // the map subscription's callback, with the message a map_server would publish
+  void feedMap(const nav_msgs::msg::OccupancyGrid & msg)
+  {
+    mapReceived(std::make_shared<nav_msgs::msg::OccupancyGrid>(msg));
+  }
+  const map_t * map() const {return map_;}
 };
 
 static std::shared_ptr<AmclNodeShim> makeNode(bool corner)
@@ -64,6 +68,7 @@ static nav_msgs::msg::OccupancyGrid makeGrid(
   unsigned int width, unsigned int height, double resolution, double ox, double oy)
 {
   nav_msgs::msg::OccupancyGrid grid;
+  grid.header.frame_id = "map";
   grid.info.width = width;
   grid.info.height = height;
   grid.info.resolution = resolution;
@@ -77,9 +82,11 @@ static nav_msgs::msg::OccupancyGrid makeGrid(
 constexpr double kOx = -0.846;
 constexpr double kOy = 9.168;
 
-// nav_msgs/MapMetaData: info.origin is the lower-left corner of cell (0, 0). Cell i spans
-// [origin + i * res, origin + (i + 1) * res) and its centre is at origin + (i + 0.5) * res,
-// the convention of nav2_map_server and nav2_costmap_2d (Costmap2D::mapToWorld).
+// The corner convention nav2_costmap_2d uses (Costmap2D::mapToWorld / worldToMap): info.origin
+// is the corner of cell (0, 0), cell i spans [origin + i * res, origin + (i + 1) * res) and
+// its centre is at origin + (i + 0.5) * res. With map_origin_is_cell_corner true, AMCL must
+// use the same frame. (slam_toolbox/Karto maps use the centre convention instead; the point
+// of the flag is that AMCL and the costmaps agree, not that one producer is right.)
 // Returns one line per violation of that convention (empty: the map follows it).
 static std::vector<std::string> cornerConventionViolations(
   map_t * map, double ox, double oy, double res, int width, int height)
@@ -191,9 +198,9 @@ TEST(MapOriginCentre, FalseIsUpstream_1_3_14)
   }
 }
 
-// (b) true follows the message definition: centre of cell i at origin + (i + 0.5) * res,
-// and a point just inside any corner of a cell maps to that cell.
-TEST(MapOriginCorner, TrueFollowsMapMetaData)
+// (b) true uses the costmaps' frame: centre of cell i at origin + (i + 0.5) * res, and a
+// point just inside any corner of a cell maps to that cell.
+TEST(MapOriginCorner, TrueMatchesCostmapFrame)
 {
   auto node = makeNode(true);
   for (const auto & [w, h] : kSizes) {
@@ -210,8 +217,9 @@ TEST(MapOriginCorner, TrueFollowsMapMetaData)
   }
 }
 
-// (c) The check in (b) is falsifiable: the upstream conversion fails it, on cell centres
-// (half a cell off) and on points in the upper half of each cell (read as the next cell).
+// (c) The check in (b) is falsifiable: the upstream (centre) conversion fails it, on cell
+// centres (half a cell off the costmaps') and on points in the upper half of each cell (read
+// as the next cell).
 TEST(MapOriginCorner, UpstreamConversionFailsTheCornerCheck)
 {
   auto node = makeNode(false);
@@ -270,26 +278,77 @@ TEST(MapOriginCorner, OccupiedCellIsWhereTheMessagePutsIt)
   map_free(map);
 }
 
-// A runtime change is rejected as a whole (no other parameter of the request is applied);
-// setting the current value is not a change and is accepted.
-TEST(MapOriginParameter, RuntimeChangeRejected)
+// The parameter is read-only: rclcpp refuses a set in every lifecycle state (the map is
+// converted only on receipt, also while inactive, so a set outside the active window would
+// split the parameter from the live map). The whole request fails, so no other parameter in
+// it is applied either.
+static void expectSetRefused(const std::shared_ptr<AmclNodeShim> & node, const char * state)
 {
-  auto node = makeNode(false);
-  const double alpha1 = node->alpha1();
-  auto result = node->setParameters(
+  const bool before = node->cornerConvention();
+  const double alpha1 = node->get_parameter("alpha1").as_double();
+  auto result = node->set_parameter(rclcpp::Parameter("map_origin_is_cell_corner", !before));
+  EXPECT_FALSE(result.successful) << state;
+  auto batch = node->set_parameters_atomically(
     {rclcpp::Parameter("alpha1", alpha1 + 0.3),
-      rclcpp::Parameter("map_origin_is_cell_corner", true)});
-  EXPECT_FALSE(result.successful);
-  EXPECT_NE(result.reason.find("map_origin_is_cell_corner"), std::string::npos) << result.reason;
-  EXPECT_FALSE(node->cornerConvention());
-  EXPECT_EQ(node->alpha1(), alpha1);
+      rclcpp::Parameter("map_origin_is_cell_corner", !before)});
+  EXPECT_FALSE(batch.successful) << state;
+  EXPECT_EQ(node->get_parameter("map_origin_is_cell_corner").as_bool(), before) << state;
+  EXPECT_EQ(node->cornerConvention(), before) << state;
+  EXPECT_EQ(node->get_parameter("alpha1").as_double(), alpha1) << state;
+}
 
-  result = node->setParameters({rclcpp::Parameter("map_origin_is_cell_corner", false)});
-  EXPECT_TRUE(result.successful) << result.reason;
+TEST(MapOriginLifecycle, SetRefusedInactiveActiveAndDeactivated)
+{
+  auto node = std::make_shared<AmclNodeShim>();
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
   EXPECT_FALSE(node->cornerConvention());
+  expectSetRefused(node, "inactive");
+  ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  expectSetRefused(node, "active");
+  ASSERT_EQ(node->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  expectSetRefused(node, "deactivated");
+  node->cleanup();
+}
 
-  auto corner = makeNode(true);
-  result = corner->setParameters({rclcpp::Parameter("map_origin_is_cell_corner", false)});
-  EXPECT_FALSE(result.successful);
-  EXPECT_TRUE(corner->cornerConvention());
+// A launch-time value of true (parameter override, as a launch file passes it) is read at
+// configure and the map received afterwards is converted by the corner formula.
+TEST(MapOriginLifecycle, OverrideTrueReadAtConfigure)
+{
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({rclcpp::Parameter("map_origin_is_cell_corner", true)});
+  auto node = std::make_shared<AmclNodeShim>(options);
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_TRUE(node->cornerConvention());
+  const auto grid = makeGrid(7, 5, 0.02, kOx, kOy);
+  const double res = grid.info.resolution;
+  node->feedMap(grid);
+  ASSERT_NE(node->map(), nullptr);
+  EXPECT_EQ(node->map()->origin_x, kOx + (7 / 2 + 0.5) * res);
+  EXPECT_EQ(node->map()->origin_y, kOy + (5 / 2 + 0.5) * res);
+  expectSetRefused(node, "inactive, override true");
+  node->cleanup();
+}
+
+// The study sets the value from a --params-file: a read-only declaration still takes it.
+TEST(MapOriginLifecycle, ParamsFileTrueReadAtConfigure)
+{
+  const std::string path = testing::TempDir() + "amcl_map_origin_params.yaml";
+  {
+    std::ofstream f(path);
+    f << "amcl:\n  ros__parameters:\n    map_origin_is_cell_corner: true\n";
+  }
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "--params-file", path});
+  auto node = std::make_shared<AmclNodeShim>(options);
+  EXPECT_TRUE(node->get_parameter("map_origin_is_cell_corner").as_bool());
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_TRUE(node->cornerConvention());
+  const auto grid = makeGrid(8, 6, 0.02, kOx, kOy);
+  const double res = grid.info.resolution;
+  node->feedMap(grid);
+  ASSERT_NE(node->map(), nullptr);
+  EXPECT_EQ(node->map()->origin_x, kOx + (8 / 2 + 0.5) * res);
+  EXPECT_EQ(node->map()->origin_y, kOy + (6 / 2 + 0.5) * res);
+  node->cleanup();
+  std::remove(path.c_str());
 }
