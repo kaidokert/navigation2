@@ -279,9 +279,9 @@ protected:
   /*
    * @brief Create a laser object
    */
-  nav2_amcl::Laser * createLaserObject();
+  std::unique_ptr<nav2_amcl::Laser> createLaserObject();
   int scan_error_count_{0};
-  std::vector<nav2_amcl::Laser *> lasers_;
+  std::vector<std::unique_ptr<nav2_amcl::Laser>> lasers_;
   std::vector<bool> lasers_update_;
   std::map<std::string, int> frame_to_laser_;
   rclcpp::Time last_laser_received_ts_;
@@ -393,6 +393,10 @@ protected:
   std::string scan_topic_{"scan"};
   std::string map_topic_{"map"};
   bool freespace_downsampling_ = false;
+  // GENERIC: true reads the map's info.origin as the corner of cell (0, 0), as
+  // nav2_costmap_2d does; false as its centre (upstream, Karto/slam_toolbox).
+  // Read-only parameter, read at configure.
+  bool map_origin_is_cell_corner_ = false;
 };
 
 }  // namespace nav2_amcl

@@ -64,6 +64,13 @@ AmclNode::AmclNode(const rclcpp::NodeOptions & options)
 {
   RCLCPP_INFO(get_logger(), "Creating");
 
+  init_pose_[0] = 0.0;
+  init_pose_[1] = 0.0;
+  init_pose_[2] = 0.0;
+  init_cov_[0] = 0.0;
+  init_cov_[1] = 0.0;
+  init_cov_[2] = 0.0;
+
   add_parameter(
     "alpha1", rclcpp::ParameterValue(0.2),
     "This is the alpha1 parameter", "These are additional constraints for alpha1");
@@ -232,6 +239,30 @@ AmclNode::AmclNode(const rclcpp::NodeOptions & options)
     "freespace_downsampling", rclcpp::ParameterValue(
       false),
     "Downsample the free space used by the Pose Generator. Use it with large maps to save memory");
+
+  // GENERIC: it picks which consumers' cell convention AMCL shares; it is not fitted to a
+  // robot, room or map.
+  // true: AMCL reads info.origin as the corner of cell (0, 0), the same as nav2_costmap_2d
+  //   and other map_server consumers, so AMCL and the costmaps share one map frame.
+  // false (default, upstream 1.3.14 bit for bit): AMCL reads info.origin as the centre of
+  //   cell (0, 0). That is Karto/slam_toolbox's convention (Karto WorldToGrid rounds); on
+  //   such maps AMCL's map frame is then half a cell from the costmaps' frame.
+  // With true on a slam_toolbox map, AMCL and the costmaps agree and the whole map frame sits
+  // half a cell from Karto's: poses stored in map coordinates (docks, course points) move by
+  // res / 2 on each axis relative to the walls' true positions.
+  // Read-only: set at launch (params file or override), read at configure. The map is
+  // converted only on receipt, so a later change would split the parameter from the live map.
+  // Not settable at runtime, even to its current value (ros2 param set / param load refuse
+  // it); check the value in use from the INFO line convertMap logs.
+  add_parameter(
+    "map_origin_is_cell_corner", rclcpp::ParameterValue(false),
+    "GENERIC (picks the cell convention AMCL shares, not a fitted value). true: info.origin "
+    "is the corner of cell (0, 0), as nav2_costmap_2d and map_server consumers read it, so "
+    "AMCL and the costmaps share one frame. false (default, upstream): info.origin is the "
+    "centre of cell (0, 0), Karto/slam_toolbox's convention; the map frame is then half a "
+    "cell from the costmaps'. Set at launch only (params file or override); not settable at "
+    "runtime, even to its current value; verify with the INFO log line",
+    "", true);
 }
 
 AmclNode::~AmclNode()
@@ -798,7 +829,7 @@ bool AmclNode::updateFilter(
   const pf_vector_t & pose)
 {
   nav2_amcl::LaserData ldata;
-  ldata.laser = lasers_[laser_index];
+  ldata.laser = lasers_[laser_index].get();
   ldata.range_count = laser_scan->ranges.size();
   // To account for lasers that are mounted upside-down, we determine the
   // min, max, and increment angles of the laser in the base frame.
@@ -1038,25 +1069,25 @@ AmclNode::sendMapToOdomTransform(const tf2::TimePoint & transform_expiration)
   tf_broadcaster_->sendTransform(tmp_tf_stamped);
 }
 
-nav2_amcl::Laser *
+std::unique_ptr<nav2_amcl::Laser>
 AmclNode::createLaserObject()
 {
   RCLCPP_INFO(get_logger(), "createLaserObject");
 
   if (sensor_model_type_ == "beam") {
-    return new nav2_amcl::BeamModel(
+    return std::make_unique<nav2_amcl::BeamModel>(
       z_hit_, z_short_, z_max_, z_rand_, sigma_hit_, lambda_short_,
       0.0, max_beams_, map_);
   }
 
   if (sensor_model_type_ == "likelihood_field_prob") {
-    return new nav2_amcl::LikelihoodFieldModelProb(
+    return std::make_unique<nav2_amcl::LikelihoodFieldModelProb>(
       z_hit_, z_rand_, sigma_hit_,
       laser_likelihood_max_dist_, do_beamskip_, beam_skip_distance_, beam_skip_threshold_,
       beam_skip_error_threshold_, max_beams_, map_);
   }
 
-  return new nav2_amcl::LikelihoodFieldModel(
+  return std::make_unique<nav2_amcl::LikelihoodFieldModel>(
     z_hit_, z_rand_, sigma_hit_,
     laser_likelihood_max_dist_, max_beams_, map_);
 }
@@ -1113,6 +1144,7 @@ AmclNode::initParameters()
   get_parameter("scan_topic", scan_topic_);
   get_parameter("map_topic", map_topic_);
   get_parameter("freespace_downsampling", freespace_downsampling_);
+  get_parameter("map_origin_is_cell_corner", map_origin_is_cell_corner_);
 
   save_pose_period_ = tf2::durationFromSec(1.0 / save_pose_rate);
   transform_tolerance_ = tf2::durationFromSec(tmp_tol);
@@ -1252,7 +1284,13 @@ AmclNode::dynamicParametersCallback(
         lambda_short_ = parameter.as_double();
         reinit_laser = true;
       } else if (param_name == "laser_likelihood_max_dist") {
-        laser_likelihood_max_dist_ = parameter.as_double();
+        const double value = parameter.as_double();
+        if (value < 0.0) {
+          result.successful = false;
+          result.reason = "laser_likelihood_max_dist must be non-negative";
+          return result;
+        }
+        laser_likelihood_max_dist_ = value;
         reinit_laser = true;
       } else if (param_name == "laser_max_range") {
         laser_max_range_ = parameter.as_double();
@@ -1480,8 +1518,24 @@ AmclNode::convertMap(const nav_msgs::msg::OccupancyGrid & map_msg)
   map->size_x = map_msg.info.width;
   map->size_y = map_msg.info.height;
   map->scale = map_msg.info.resolution;
-  map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2) * map->scale;
-  map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2) * map->scale;
+  // map_t keeps the world position of the centre of cell size / 2 (MAP_WXGX, MAP_GXWX).
+  if (map_origin_is_cell_corner_) {
+    // info.origin is the CORNER of cell (0, 0): the centre of cell i is at
+    // origin + (i + 0.5) * resolution, the same frame as nav2_costmap_2d.
+    map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2 + 0.5) * map->scale;
+    map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2 + 0.5) * map->scale;
+  } else {
+    // Upstream: info.origin is the CENTRE of cell (0, 0) (Karto/slam_toolbox's convention).
+    map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2) * map->scale;
+    map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2) * map->scale;
+  }
+  RCLCPP_INFO(
+    get_logger(),
+    "Map origin convention: info.origin is the %s of cell (0, 0) (map_origin_is_cell_corner=%s); "
+    "map origin_x=%.6f origin_y=%.6f (centre of cell %d, %d), resolution %.6f",
+    map_origin_is_cell_corner_ ? "corner" : "centre",
+    map_origin_is_cell_corner_ ? "true" : "false",
+    map->origin_x, map->origin_y, map->size_x / 2, map->size_y / 2, map->scale);
 
   map->cells =
     reinterpret_cast<map_cell_t *>(malloc(sizeof(map_cell_t) * map->size_x * map->size_y));
