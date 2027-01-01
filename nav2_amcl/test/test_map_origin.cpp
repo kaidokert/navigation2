@@ -87,9 +87,11 @@ constexpr double kOy = 9.168;
 // its centre is at origin + (i + 0.5) * res. With map_origin_is_cell_corner true, AMCL must
 // use the same frame. (slam_toolbox/Karto maps use the centre convention instead; the point
 // of the flag is that AMCL and the costmaps agree, not that one producer is right.)
-// Returns one line per violation of that convention (empty: the map follows it).
+// Returns one line per violation of that convention (empty: the map follows it). Points
+// exactly on a cell boundary are not asserted (floating-point rounding can put them in either
+// cell); the checks stay 1e-3 cell away from boundaries.
 static std::vector<std::string> cornerConventionViolations(
-  map_t * map, double ox, double oy, double res, int width, int height)
+  const map_t * map, double ox, double oy, double res, int width, int height)
 {
   std::vector<std::string> out;
   auto fail = [&out](const std::string & what) {out.push_back(what);};
@@ -326,6 +328,49 @@ TEST(MapOriginLifecycle, OverrideTrueReadAtConfigure)
   EXPECT_EQ(node->map()->origin_x, kOx + (7 / 2 + 0.5) * res);
   EXPECT_EQ(node->map()->origin_y, kOy + (5 / 2 + 0.5) * res);
   expectSetRefused(node, "inactive, override true");
+  node->cleanup();
+}
+
+// The map AMCL holds after feedMap follows the corner formula and the corner check.
+static void expectCornerMap(
+  const std::shared_ptr<AmclNodeShim> & node, const nav_msgs::msg::OccupancyGrid & grid,
+  const char * label)
+{
+  node->feedMap(grid);
+  const map_t * map = node->map();
+  ASSERT_NE(map, nullptr) << label;
+  const int w = grid.info.width, h = grid.info.height;
+  const double res = grid.info.resolution;
+  const double ox = grid.info.origin.position.x, oy = grid.info.origin.position.y;
+  EXPECT_EQ(map->size_x, w) << label;
+  EXPECT_EQ(map->size_y, h) << label;
+  EXPECT_EQ(map->origin_x, ox + (w / 2 + 0.5) * res) << label;
+  EXPECT_EQ(map->origin_y, oy + (h / 2 + 0.5) * res) << label;
+  const auto violations = cornerConventionViolations(map, ox, oy, res, w, h);
+  EXPECT_TRUE(violations.empty())
+    << label << ": " << violations.size() << " violations\n" << joinFirst(violations);
+}
+
+// Later maps use the same convention as the first: a map received while ACTIVE (map_server
+// load_map, a map switch, a map_server restart) and maps after cleanup -> configure, each with
+// a different size (odd / even) and origin.
+TEST(MapOriginLifecycle, MapsWhileActiveAndAfterReconfigure)
+{
+  rclcpp::NodeOptions options;
+  options.parameter_overrides({rclcpp::Parameter("map_origin_is_cell_corner", true)});
+  auto node = std::make_shared<AmclNodeShim>(options);
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  expectCornerMap(node, makeGrid(7, 5, 0.02, kOx, kOy), "first map, inactive");
+  ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  expectCornerMap(node, makeGrid(8, 6, 0.05, 3.21, -4.57), "second map, active");
+  ASSERT_EQ(node->deactivate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  ASSERT_EQ(node->cleanup().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_UNCONFIGURED);
+  ASSERT_EQ(node->configure().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_INACTIVE);
+  EXPECT_TRUE(node->cornerConvention());
+  expectCornerMap(node, makeGrid(169, 4, 0.02, -1.5, 2.25), "first map after reconfigure");
+  ASSERT_EQ(node->activate().id(), lifecycle_msgs::msg::State::PRIMARY_STATE_ACTIVE);
+  expectCornerMap(node, makeGrid(6, 9, 0.05, -7.03, 0.41), "second map after reconfigure, active");
+  node->deactivate();
   node->cleanup();
 }
 

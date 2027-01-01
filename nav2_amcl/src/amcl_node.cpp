@@ -249,16 +249,19 @@ AmclNode::AmclNode(const rclcpp::NodeOptions & options)
   //   such maps AMCL's map frame is then half a cell from the costmaps' frame.
   // With true on a slam_toolbox map, AMCL and the costmaps agree and the whole map frame sits
   // half a cell from Karto's: poses stored in map coordinates (docks, course points) move by
-  // at most res / 2 per axis relative to the walls' true positions.
+  // res / 2 on each axis relative to the walls' true positions.
   // Read-only: set at launch (params file or override), read at configure. The map is
   // converted only on receipt, so a later change would split the parameter from the live map.
+  // Not settable at runtime, even to its current value (ros2 param set / param load refuse
+  // it); check the value in use from the INFO line convertMap logs.
   add_parameter(
     "map_origin_is_cell_corner", rclcpp::ParameterValue(false),
     "GENERIC (picks the cell convention AMCL shares, not a fitted value). true: info.origin "
     "is the corner of cell (0, 0), as nav2_costmap_2d and map_server consumers read it, so "
     "AMCL and the costmaps share one frame. false (default, upstream): info.origin is the "
     "centre of cell (0, 0), Karto/slam_toolbox's convention; the map frame is then half a "
-    "cell from the costmaps'. Read-only: set at launch",
+    "cell from the costmaps'. Set at launch only (params file or override); not settable at "
+    "runtime, even to its current value; verify with the INFO log line",
     "", true);
 }
 
