@@ -239,6 +239,22 @@ AmclNode::AmclNode(const rclcpp::NodeOptions & options)
     "freespace_downsampling", rclcpp::ParameterValue(
       false),
     "Downsample the free space used by the Pose Generator. Use it with large maps to save memory");
+
+  // GENERIC: a map-message convention, not a robot, room or map property.
+  // nav_msgs/MapMetaData defines info.origin as the lower-left CORNER of cell (0, 0), so the
+  // centre of cell i is at origin + (i + 0.5) * resolution, as nav2_map_server and
+  // nav2_costmap_2d read it. Upstream AMCL (1.3.14 and earlier) reads info.origin as the
+  // CENTRE of cell (0, 0), which shifts its map half a cell towards -x and -y against the
+  // costmaps. true: corner convention (matches the message definition and the costmaps).
+  // false (default): the upstream centre convention, bit for bit.
+  // Read at configure; the map is converted only when it is received, so changes while
+  // active are rejected.
+  add_parameter(
+    "map_origin_is_cell_corner", rclcpp::ParameterValue(false),
+    "GENERIC. true: read the map's info.origin as the lower-left corner of cell (0, 0), as "
+    "nav_msgs/MapMetaData defines it and the costmaps read it. false: read it as the centre "
+    "of cell (0, 0), as upstream AMCL does (half a cell off). Read at configure; runtime "
+    "changes are rejected");
 }
 
 AmclNode::~AmclNode()
@@ -1120,6 +1136,7 @@ AmclNode::initParameters()
   get_parameter("scan_topic", scan_topic_);
   get_parameter("map_topic", map_topic_);
   get_parameter("freespace_downsampling", freespace_downsampling_);
+  get_parameter("map_origin_is_cell_corner", map_origin_is_cell_corner_);
 
   save_pose_period_ = tf2::durationFromSec(1.0 / save_pose_rate);
   transform_tolerance_ = tf2::durationFromSec(tmp_tol);
@@ -1190,6 +1207,22 @@ AmclNode::dynamicParametersCallback(
   bool reinit_odom = false;
   bool reinit_laser = false;
   bool reinit_map = false;
+
+  // The map is converted with this convention only when it is received, so a runtime change
+  // would leave the live map in the old convention while the parameter reads the new one.
+  // Reject the whole request before any other parameter in it is applied.
+  for (const auto & parameter : parameters) {
+    if (parameter.get_name() == "map_origin_is_cell_corner" &&
+      (parameter.get_type() != ParameterType::PARAMETER_BOOL ||
+      parameter.as_bool() != map_origin_is_cell_corner_))
+    {
+      result.successful = false;
+      result.reason =
+        "map_origin_is_cell_corner is read at configure and cannot be changed at runtime";
+      RCLCPP_WARN(get_logger(), "%s", result.reason.c_str());
+      return result;
+    }
+  }
 
   for (auto parameter : parameters) {
     const auto & param_type = parameter.get_type();
@@ -1493,11 +1526,24 @@ AmclNode::convertMap(const nav_msgs::msg::OccupancyGrid & map_msg)
   map->size_x = map_msg.info.width;
   map->size_y = map_msg.info.height;
   map->scale = map_msg.info.resolution;
-  // nav_msgs/MapMetaData: info.origin is the lower-left CORNER of cell (0, 0), so the centre
-  // of cell i is at origin + (i + 0.5) * resolution (as in map_server and costmap_2d).
   // map_t keeps the world position of the centre of cell size / 2 (MAP_WXGX, MAP_GXWX).
-  map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2 + 0.5) * map->scale;
-  map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2 + 0.5) * map->scale;
+  if (map_origin_is_cell_corner_) {
+    // nav_msgs/MapMetaData: info.origin is the lower-left CORNER of cell (0, 0), so the centre
+    // of cell i is at origin + (i + 0.5) * resolution (as in map_server and costmap_2d).
+    map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2 + 0.5) * map->scale;
+    map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2 + 0.5) * map->scale;
+  } else {
+    // Upstream: info.origin read as the centre of cell (0, 0).
+    map->origin_x = map_msg.info.origin.position.x + (map->size_x / 2) * map->scale;
+    map->origin_y = map_msg.info.origin.position.y + (map->size_y / 2) * map->scale;
+  }
+  RCLCPP_INFO(
+    get_logger(),
+    "Map origin convention: info.origin is the %s of cell (0, 0) (map_origin_is_cell_corner=%s); "
+    "map origin_x=%.6f origin_y=%.6f (centre of cell %d, %d), resolution %.6f",
+    map_origin_is_cell_corner_ ? "corner" : "centre",
+    map_origin_is_cell_corner_ ? "true" : "false",
+    map->origin_x, map->origin_y, map->size_x / 2, map->size_y / 2, map->scale);
 
   map->cells =
     reinterpret_cast<map_cell_t *>(malloc(sizeof(map_cell_t) * map->size_x * map->size_y));

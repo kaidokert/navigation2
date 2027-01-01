@@ -393,6 +393,9 @@ protected:
   std::string scan_topic_{"scan"};
   std::string map_topic_{"map"};
   bool freespace_downsampling_ = false;
+  // GENERIC: true reads the map's info.origin as the corner of cell (0, 0) (nav_msgs
+  // definition), false as its centre (upstream). Read at configure.
+  bool map_origin_is_cell_corner_ = false;
 };
 
 }  // namespace nav2_amcl
