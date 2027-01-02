@@ -351,6 +351,7 @@ nav_msgs::msg::Path PathHandler::transformPath(
         global_plan_up_to_inversion_ = global_plan_;
         inversion_locale_ = utils::removePosesAfterFirstInversion(global_plan_up_to_inversion_);
       }
+      kept_stroke_active_ = keep_stroke && inversion_locale_ == kKeptStrokeLocale;
       has_cusp_original_orientation_ = false;
       if (inversion_locale_ > 0u &&
         static_cast<size_t>(inversion_locale_) <= global_plan_.poses.size())
@@ -361,7 +362,8 @@ nav_msgs::msg::Path PathHandler::transformPath(
       }
       // Not set for a kept stroke: that flag pins the penultimate pose, so a kept [cusp, R]
       // could never collapse to [R] and the exhausted / stranded handoff gates (which need a
-      // consumed segment) could never release it. A kept stroke collapses like any segment.
+      // consumed segment) could never release it. A kept stroke collapses like any segment;
+      // kept_stroke_active_ stops that collapse from handing it off before the robot is at R.
       two_pose_post_cusp_segment_ =
         retain_cusp_pose && (global_plan_up_to_inversion_.poses.size() == 2u);
       handoff_blocked_cycles_ = 0u;
@@ -881,6 +883,7 @@ void PathHandler::setPath(const nav_msgs::msg::Path & plan)
   global_plan_up_to_inversion_ = global_plan_;
   terminal_stub_aligned_ = false;
   two_pose_post_cusp_segment_ = false;
+  kept_stroke_active_ = false;
   has_cusp_original_orientation_ = false;
   bool same_active_cusp = false;
   bool cusp_moved = false;
@@ -1392,7 +1395,11 @@ bool PathHandler::isWithinInversionTolerances(
   // Protect unconsumed positioning strokes even when the entire segment fits
   // inside the XY arrival radius. Otherwise a replan's short reverse setup can
   // be handed off at its starting pose, before the optimizer ever sees it.
+  // A kept one-step stroke (#631) keeps the unexhausted along-track guard even once it has
+  // collapsed to [R]: its whole length is "the last step", so the exhausted threshold would
+  // release it with up to exhausted_along_track_threshold of the stroke undriven.
   const bool premature_along_track =
+    (kept_stroke_active_ && along_track_remaining > cusp_along_track_threshold_) ||
     ((!is_segment_exhausted && along_track_remaining > cusp_along_track_threshold_) ||
     (is_segment_exhausted && !is_lateral_exhausted &&
     along_track_remaining > cusp_along_track_threshold_) ||

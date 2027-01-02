@@ -285,9 +285,11 @@ protected:
    * straight-stub yaw AND lateral tolerances of C's pose), which is dropped. Every one-step
    * stroke gets one [HANDOFF_STROKE_KEEP] or [HANDOFF_STROKE_DROP] line naming the rule.
    *
-   * Right after the keep the robot stands at C, inside R's xy gate; only the along-track guard
-   * (cusp_along_track_threshold) stops a second handoff there without motion. Smac's 3.9 cm
-   * step clears the 1.5 cm default; a stroke not much longer than the threshold would not.
+   * Right after the keep the robot stands near C, inside R's xy gate. A kept stroke is held
+   * (kept_stroke_active_) until the robot is within cusp_along_track_threshold of R
+   * along-track, also after the per-cycle prune has collapsed [C, R] to [R]; only then may the
+   * normal or exhausted gate hand it off. The stranded handoff still releases it. A robot that
+   * already stands within that threshold of R's station counts as having reached R.
    *
    * @return true to keep the stroke (cut at inversion_locale_ - 1), false to cut as before.
    */
@@ -399,6 +401,10 @@ protected:
   unsigned int inversion_locale_{0u};
   bool terminal_stub_aligned_{false};
   bool two_pose_post_cusp_segment_{false};
+  // The active segment is a kept one-step stroke [C, R] (#631). Its handoff at R needs the
+  // robot within cusp_along_track_threshold of R along-track, even after the per-cycle prune
+  // has collapsed the stroke to [R]: the collapse alone must not open the exhausted gate.
+  bool kept_stroke_active_{false};
   bool current_segment_is_reverse_{false};
   // Structural length of the active segment, set at handoff time.
   // Thread safety: follows the same single-threaded controller model as
