@@ -13,10 +13,20 @@
 // limitations under the License.
 
 #include <chrono>
+#include <cmath>
+#include <cstdarg>
+#include <cstdio>
+#include <limits>
+#include <memory>
+#include <mutex>
+#include <optional>
+#include <string>
 #include <thread>
+#include <vector>
 
 #include "gtest/gtest.h"
 #include "rclcpp/rclcpp.hpp"
+#include "rcutils/logging.h"
 #include "nav2_mppi_controller/tools/path_handler.hpp"
 #include "nav2_mppi_controller/tools/utils.hpp"
 #include "nav2_costmap_2d/cost_values.hpp"
@@ -2325,4 +2335,267 @@ TEST(PathHandlerSideUseTests, ProgressAnchorRadius)
   EXPECT_EQ(run("side_anchor_a_node", 0.15, -1.0), 2u) << "gate 0.15, unset: anchor, as today";
   EXPECT_EQ(run("side_anchor_b_node", 0.05, -1.0), 1u) << "gate 0.05, unset: follows the gate";
   EXPECT_EQ(run("side_anchor_c_node", 0.05, 0.15), 2u) << "gate 0.05, pinned 0.15: anchor";
+}
+
+// ---------------------------------------------------------------------------------------------
+// One-step strokes at a cusp handoff (ros_dabbling_priv#631). A stroke of a single plan step
+// between two cusps (Smac: one 3.9 cm primitive) used to be cut away by the handoff prune, so
+// removePosesAfterFirstInversion found no inversion and the planned gear change vanished with
+// no log line. keep_one_step_strokes (GENERIC, default false) keeps the cusp pose so the stroke
+// becomes the active segment; a collinear back-and-forth stub is dropped with a log line.
+// ---------------------------------------------------------------------------------------------
+namespace
+{
+// Captures every formatted log message while alive (the [HANDOFF_STROKE_*] lines are the only
+// observable of a dropped stroke: the segment itself looks exactly as it did before the fix).
+class LogCapture
+{
+public:
+  LogCapture()
+  {
+    std::lock_guard<std::mutex> lock(mutex());
+    messages().clear();
+    previous_ = rcutils_logging_get_output_handler();
+    rcutils_logging_set_output_handler(&LogCapture::handler);
+  }
+  ~LogCapture() {rcutils_logging_set_output_handler(previous_);}
+
+  bool contains(const std::string & a, const std::string & b = "") const
+  {
+    std::lock_guard<std::mutex> lock(mutex());
+    for (const auto & m : messages()) {
+      if (m.find(a) != std::string::npos && (b.empty() || m.find(b) != std::string::npos)) {
+        return true;
+      }
+    }
+    return false;
+  }
+
+  std::string dump() const
+  {
+    std::lock_guard<std::mutex> lock(mutex());
+    std::string out;
+    for (const auto & m : messages()) {
+      if (m.find("HANDOFF") != std::string::npos) {
+        out += m + "\n";
+      }
+    }
+    return out;
+  }
+
+private:
+  static std::mutex & mutex()
+  {
+    static std::mutex m;
+    return m;
+  }
+  static std::vector<std::string> & messages()
+  {
+    static std::vector<std::string> v;
+    return v;
+  }
+  static void handler(
+    const rcutils_log_location_t *, int, const char *, rcutils_time_point_value_t,
+    const char * format, va_list * args)
+  {
+    va_list copy;
+    va_copy(copy, *args);
+    char buf[1024];
+    std::vsnprintf(buf, sizeof(buf), format, copy);
+    va_end(copy);
+    std::lock_guard<std::mutex> lock(mutex());
+    messages().emplace_back(buf);
+  }
+  rcutils_logging_output_handler_t previous_;
+};
+
+struct StrokeSetup
+{
+  std::unique_ptr<PathHandlerWrapper> handler;
+  std::shared_ptr<rclcpp_lifecycle::LifecycleNode> node;
+  std::shared_ptr<nav2_costmap_2d::Costmap2DROS> costmap_ros;
+  std::shared_ptr<ParametersHandler> param_handler;
+};
+
+// keep < 0: leave keep_one_step_strokes undeclared (the C++ default applies).
+// yaw_tol / lat_tol: nullopt leaves the straight-stub tolerance undeclared (C++ default).
+// (Not a NaN sentinel: this package builds with -ffast-math, which folds std::isnan to false.)
+StrokeSetup makeStrokeHandler(
+  const std::string & node_name, int keep,
+  std::optional<double> yaw_tol = std::nullopt,
+  std::optional<double> lat_tol = std::nullopt)
+{
+  StrokeSetup s;
+  s.handler = std::make_unique<PathHandlerWrapper>();
+  s.node = std::make_shared<rclcpp_lifecycle::LifecycleNode>(node_name);
+  s.node->declare_parameter("dummy.max_robot_pose_search_dist", rclcpp::ParameterValue(99999.9));
+  s.node->declare_parameter("dummy.enforce_path_inversion", rclcpp::ParameterValue(true));
+  s.node->declare_parameter("dummy.inversion_xy_tolerance", rclcpp::ParameterValue(0.05));
+  s.node->declare_parameter("dummy.inversion_yaw_tolerance", rclcpp::ParameterValue(0.40));
+  s.node->declare_parameter("dummy.micro_cusp_length_threshold", rclcpp::ParameterValue(0.01));
+  s.node->declare_parameter("dummy.min_inversion_horizon", rclcpp::ParameterValue(0.0));
+  if (keep >= 0) {
+    s.node->declare_parameter("dummy.keep_one_step_strokes", rclcpp::ParameterValue(keep > 0));
+  }
+  if (yaw_tol) {
+    s.node->declare_parameter(
+      "dummy.one_step_stroke_straight_yaw_tolerance", rclcpp::ParameterValue(*yaw_tol));
+  }
+  if (lat_tol) {
+    s.node->declare_parameter(
+      "dummy.one_step_stroke_straight_lateral_tolerance", rclcpp::ParameterValue(*lat_tol));
+  }
+  s.costmap_ros = makeConfiguredCostmapRos();
+  s.param_handler = std::make_shared<ParametersHandler>(s.node);
+  s.handler->initialize(
+    s.node, "dummy", s.costmap_ros, s.costmap_ros->getTfBuffer(), s.param_handler.get());
+  publishIdentityTf(s.node, s.costmap_ros->getTfBuffer());
+  return s;
+}
+
+// Smac-like turn-in shuffle: forward to a cusp C at (0.60, 0.50), ONE 3.9 cm reverse step R
+// with a one-bin (5 deg) heading change, then forward again. Both R and the next pose N are
+// cusps in the dot-product sense used by utils::findFirstPathInversion.
+constexpr double kStep = 0.039;
+constexpr double kBin = 0.0873;  // one 72-bin heading step of Smac
+nav_msgs::msg::Path makeOneStepTurningStrokePath()
+{
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (int i = 0; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(0.40 + 0.05 * i, 0.50, 0.0));  // idx 4 = cusp C
+  }
+  path.poses.push_back(makeYawPose(0.60 - kStep, 0.5017, kBin));    // idx 5 = R (reverse)
+  for (int i = 1; i <= 5; ++i) {                                     // idx 6.. forward from R
+    path.poses.push_back(makeYawPose(
+        0.60 - kStep + i * kStep * std::cos(kBin), 0.5017 + i * kStep * std::sin(kBin), kBin));
+  }
+  return path;
+}
+
+// Straight back-and-forth stub: the same shuffle with zero heading change and zero lateral
+// offset. N lands back on C: driving it only adds two gear changes.
+nav_msgs::msg::Path makeOneStepStraightStubPath()
+{
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (int i = 0; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(0.40 + 0.05 * i, 0.50, 0.0));  // idx 4 = cusp C
+  }
+  path.poses.push_back(makeYawPose(0.60 - kStep, 0.50, 0.0));       // idx 5 = R
+  for (int i = 0; i <= 4; ++i) {                                     // idx 6 = N (= C), forward
+    path.poses.push_back(makeYawPose(0.60 + i * kStep, 0.50, 0.0));
+  }
+  return path;
+}
+}  // namespace
+
+// Flag off (C++ default): the parameter exists and is false, the stroke is dropped exactly as
+// before (no inversion left), and the drop is now logged with the rule that dropped it.
+TEST(PathHandlerOneStepStrokeTests, DefaultOffDropsStrokeAsBeforeAndLogsIt)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_default_node", -1);
+  rclcpp::Parameter keep;
+  ASSERT_TRUE(s.node->get_parameter("dummy.keep_one_step_strokes", keep))
+    << "keep_one_step_strokes must be declared by PathHandler::initialize";
+  EXPECT_FALSE(keep.as_bool()) << "new fork behaviour defaults to false";
+
+  s.handler->setPath(makeOneStepTurningStrokePath());
+  ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));  // robot at C: handoff
+  EXPECT_EQ(s.handler->getInversionLocale(), 0u) << "flag off: old behaviour, stroke dropped";
+  for (const auto & p : s.handler->getInvertedPath().poses) {
+    EXPECT_GT(p.pose.position.x, 0.60 - kStep + 1e-3) << "flag off: R is not in the segment";
+  }
+  EXPECT_TRUE(log.contains("[HANDOFF_STROKE_DROP]", "rule=keep_one_step_strokes_off"))
+    << log.dump();
+}
+
+// Flag on: the 1-step reverse stroke becomes the active segment [C, R] with an inversion, and
+// the handoff at R then moves on to the forward segment after it.
+TEST(PathHandlerOneStepStrokeTests, FlagOnKeepsTurningOneStepStroke)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_keep_node", 1);
+  s.handler->setPath(makeOneStepTurningStrokePath());
+  ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+
+  auto transformed = s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+  const auto & seg = s.handler->getInvertedPath().poses;
+  ASSERT_EQ(seg.size(), 2u);
+  EXPECT_NEAR(seg.front().pose.position.x, 0.60, 1e-6) << "segment starts at the cusp C";
+  EXPECT_NEAR(seg.back().pose.position.x, 0.60 - kStep, 1e-6) << "and ends at the stroke R";
+  ASSERT_FALSE(transformed.poses.empty());
+  EXPECT_NEAR(transformed.poses.back().pose.position.x, 0.60 - kStep, 1e-6)
+    << "the controller's local plan contains the reverse step";
+  EXPECT_TRUE(log.contains("[HANDOFF_STROKE_KEEP]")) << log.dump();
+
+  // Drive the stroke: at R the next handoff hands over to the forward segment after it.
+  s.handler->transformPath(makeYawPose(0.60 - kStep, 0.5017, kBin, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 0u) << log.dump();
+  ASSERT_FALSE(s.handler->getInvertedPath().poses.empty());
+  EXPECT_GT(s.handler->getInvertedPath().poses.back().pose.position.x, 0.70)
+    << "after the stroke the segment runs forward to the goal";
+}
+
+// Straight stub, flag on, default tolerances: a collinear back-and-forth stub buys nothing and
+// is dropped, with a log line that names the straight_stub rule. With the straight-stub rule
+// disabled (negative tolerance) the same stub is driven.
+TEST(PathHandlerOneStepStrokeTests, FlagOnDropsStraightStubWithLogUnlessRuleDisabled)
+{
+  {
+    LogCapture log;
+    auto s = makeStrokeHandler("one_step_straight_drop_node", 1);
+    s.handler->setPath(makeOneStepStraightStubPath());
+    ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+    s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+    EXPECT_EQ(s.handler->getInversionLocale(), 0u) << "straight stub dropped";
+    EXPECT_TRUE(log.contains("[HANDOFF_STROKE_DROP]", "rule=straight_stub")) << log.dump();
+    EXPECT_FALSE(log.contains("[HANDOFF_STROKE_KEEP]")) << log.dump();
+  }
+  {
+    LogCapture log;
+    auto s = makeStrokeHandler("one_step_straight_keep_node", 1, -1.0, -1.0);
+    s.handler->setPath(makeOneStepStraightStubPath());
+    s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+    EXPECT_EQ(s.handler->getInversionLocale(), 2u) << "rule disabled: every 1-step stroke driven";
+    ASSERT_EQ(s.handler->getInvertedPath().poses.size(), 2u);
+    EXPECT_NEAR(
+      s.handler->getInvertedPath().poses.back().pose.position.x, 0.60 - kStep, 1e-6);
+    EXPECT_TRUE(log.contains("[HANDOFF_STROKE_KEEP]")) << log.dump();
+  }
+}
+
+// The straight-stub rule needs BOTH heading and lateral offset inside tolerance: a stub with
+// zero heading change but a lateral offset beyond the lateral tolerance is driven.
+TEST(PathHandlerOneStepStrokeTests, LateralOffsetAloneKeepsStroke)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_lateral_node", 1, 0.01, 0.002);
+  auto path = makeOneStepStraightStubPath();
+  for (size_t i = 5; i < path.poses.size(); ++i) {
+    path.poses[i].pose.position.y += 0.005;  // R and everything after: 5 mm to the left
+  }
+  s.handler->setPath(path);
+  ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+  EXPECT_TRUE(log.contains("[HANDOFF_STROKE_KEEP]")) << log.dump();
+}
+
+// Dynamic parameter: keep_one_step_strokes set at runtime takes effect on the next handoff
+// (path_handler params use ParametersHandler's dynamic callback like every other param).
+TEST(PathHandlerOneStepStrokeTests, DynamicParameterEnablesKeep)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_dynamic_node", 0);
+  s.param_handler->start();  // registers the on-set-parameters callback, as the controller does
+  auto result = s.node->set_parameters_atomically(
+    {rclcpp::Parameter("dummy.keep_one_step_strokes", true)});
+  ASSERT_TRUE(result.successful) << result.reason;
+  s.handler->setPath(makeOneStepTurningStrokePath());
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
 }
