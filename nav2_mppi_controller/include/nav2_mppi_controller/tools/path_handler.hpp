@@ -285,6 +285,10 @@ protected:
    * straight-stub yaw AND lateral tolerances of C's pose), which is dropped. Every one-step
    * stroke gets one [HANDOFF_STROKE_KEEP] or [HANDOFF_STROKE_DROP] line naming the rule.
    *
+   * Right after the keep the robot stands at C, inside R's xy gate; only the along-track guard
+   * (cusp_along_track_threshold) stops a second handoff there without motion. Smac's 3.9 cm
+   * step clears the 1.5 cm default; a stroke not much longer than the threshold would not.
+   *
    * @return true to keep the stroke (cut at inversion_locale_ - 1), false to cut as before.
    */
   bool keepOneStepStrokeAtHandoff() const;

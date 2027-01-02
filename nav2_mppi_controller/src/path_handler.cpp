@@ -338,6 +338,19 @@ nav_msgs::msg::Path PathHandler::transformPath(
       prunePlan(global_plan_, global_plan_.poses.begin() + prune_idx);
       global_plan_up_to_inversion_ = global_plan_;
       inversion_locale_ = utils::removePosesAfterFirstInversion(global_plan_up_to_inversion_);
+      // The kept segment must be exactly [cusp, stroke end]. keepOneStepStrokeAtHandoff()
+      // repeats findFirstPathInversion's float test; should the two ever disagree (e.g. a
+      // near-perpendicular step under -ffast-math contraction), fall back to the stock cut
+      // rather than run a segment past the stroke end.
+      constexpr unsigned int kKeptStrokeLocale = 2u;  // [cusp, stroke end]
+      if (keep_stroke && inversion_locale_ != kKeptStrokeLocale) {
+        RCLCPP_WARN(logger_,
+          "[HANDOFF_STROKE_DROP] cusps=%u->%u rescan found inv=%u, not the stroke end: "
+          "rule=inversion_recheck (stock cut)", cusp_index_ - 1u, cusp_index_, inversion_locale_);
+        prunePlan(global_plan_, global_plan_.poses.begin() + 1);
+        global_plan_up_to_inversion_ = global_plan_;
+        inversion_locale_ = utils::removePosesAfterFirstInversion(global_plan_up_to_inversion_);
+      }
       has_cusp_original_orientation_ = false;
       if (inversion_locale_ > 0u &&
         static_cast<size_t>(inversion_locale_) <= global_plan_.poses.size())
@@ -346,8 +359,11 @@ nav_msgs::msg::Path PathHandler::transformPath(
           global_plan_.poses[inversion_locale_ - 1u].pose.orientation;
         has_cusp_original_orientation_ = true;
       }
+      // Not set for a kept stroke: that flag pins the penultimate pose, so a kept [cusp, R]
+      // could never collapse to [R] and the exhausted / stranded handoff gates (which need a
+      // consumed segment) could never release it. A kept stroke collapses like any segment.
       two_pose_post_cusp_segment_ =
-        (retain_cusp_pose || keep_stroke) && (global_plan_up_to_inversion_.poses.size() == 2u);
+        retain_cusp_pose && (global_plan_up_to_inversion_.poses.size() == 2u);
       handoff_blocked_cycles_ = 0u;
       exhausted_along_track_cycles_ = 0u;
       has_last_exhausted_check_pose_ = false;

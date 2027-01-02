@@ -114,6 +114,11 @@ public:
     global_plan_ = path;
   }
 
+  const nav_msgs::msg::Path & getGlobalPlan() const
+  {
+    return global_plan_;
+  }
+
   void setInversionLocale(unsigned int locale)
   {
     inversion_locale_ = locale;
@@ -2423,7 +2428,8 @@ struct StrokeSetup
 StrokeSetup makeStrokeHandler(
   const std::string & node_name, int keep,
   std::optional<double> yaw_tol = std::nullopt,
-  std::optional<double> lat_tol = std::nullopt)
+  std::optional<double> lat_tol = std::nullopt,
+  const std::vector<rclcpp::Parameter> & extra = {})
 {
   StrokeSetup s;
   s.handler = std::make_unique<PathHandlerWrapper>();
@@ -2444,6 +2450,9 @@ StrokeSetup makeStrokeHandler(
   if (lat_tol) {
     s.node->declare_parameter(
       "dummy.one_step_stroke_straight_lateral_tolerance", rclcpp::ParameterValue(*lat_tol));
+  }
+  for (const auto & p : extra) {
+    s.node->declare_parameter(p.get_name(), p.get_parameter_value());
   }
   s.costmap_ros = makeConfiguredCostmapRos();
   s.param_handler = std::make_shared<ParametersHandler>(s.node);
@@ -2505,9 +2514,9 @@ TEST(PathHandlerOneStepStrokeTests, DefaultOffDropsStrokeAsBeforeAndLogsIt)
   ASSERT_EQ(s.handler->getInversionLocale(), 5u);
   s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));  // robot at C: handoff
   EXPECT_EQ(s.handler->getInversionLocale(), 0u) << "flag off: old behaviour, stroke dropped";
-  for (const auto & p : s.handler->getInvertedPath().poses) {
-    EXPECT_GT(p.pose.position.x, 0.60 - kStep + 1e-3) << "flag off: R is not in the segment";
-  }
+  ASSERT_FALSE(s.handler->getGlobalPlan().poses.empty());
+  EXPECT_NEAR(s.handler->getGlobalPlan().poses.front().pose.position.x, 0.60 - kStep, 1e-6)
+    << "flag off: the stock handoff cut starts the plan at R, the cusp C is cut away";
   EXPECT_TRUE(log.contains("[HANDOFF_STROKE_DROP]", "rule=keep_one_step_strokes_off"))
     << log.dump();
 }
@@ -2531,6 +2540,13 @@ TEST(PathHandlerOneStepStrokeTests, FlagOnKeepsTurningOneStepStroke)
   EXPECT_NEAR(transformed.poses.back().pose.position.x, 0.60 - kStep, 1e-6)
     << "the controller's local plan contains the reverse step";
   EXPECT_TRUE(log.contains("[HANDOFF_STROKE_KEEP]")) << log.dump();
+  EXPECT_NEAR(s.handler->getGlobalPlan().poses.front().pose.position.x, 0.60, 1e-6)
+    << "flag on: the handoff cut keeps the cusp C as the first plan pose";
+
+  // Next cycle, robot still at C (inside R's xy gate): the along-track guard must hold the
+  // stroke, not hand it off without motion.
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << "no second handoff before the stroke is driven";
 
   // Drive the stroke: at R the next handoff hands over to the forward segment after it.
   s.handler->transformPath(makeYawPose(0.60 - kStep, 0.5017, kBin, "odom"));
@@ -2598,4 +2614,107 @@ TEST(PathHandlerOneStepStrokeTests, DynamicParameterEnablesKeep)
   s.handler->setPath(makeOneStepTurningStrokePath());
   s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
   EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+}
+
+// A kept stroke must still collapse to [R] once the robot is at its end, so the exhausted gate
+// can release a robot that finished the stroke beside R (outside the normal xy gate). Pinning
+// the cusp pose there (two_pose_post_cusp_segment_) would hold [C, R] and block it forever.
+TEST(PathHandlerOneStepStrokeTests, KeptStrokeEndedBesideEndIsReleasedByExhaustedGate)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler(
+    "one_step_exhausted_node", 1, std::nullopt, std::nullopt,
+    {rclcpp::Parameter("dummy.exhausted_cusp_xy_tolerance", 0.30)});
+  s.handler->setPath(makeOneStepTurningStrokePath());
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  ASSERT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+
+  // Stroke finished 8 cm to the side of R (beyond the 5 cm gate, inside the 30 cm exhausted one).
+  const double side = 0.08;
+  s.handler->transformPath(makeYawPose(
+      0.60 - kStep - side * std::sin(kBin), 0.5017 + side * std::cos(kBin), kBin, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 0u)
+    << "exhausted gate releases the consumed stroke\n" << log.dump();
+}
+
+// The straight-stub rule needs BOTH tolerances: a heading change alone (zero lateral offset)
+// keeps the stroke.
+TEST(PathHandlerOneStepStrokeTests, HeadingChangeAloneKeepsStroke)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_heading_node", 1);
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (int i = 0; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(0.40 + 0.05 * i, 0.50, 0.0));  // idx 4 = cusp C
+  }
+  path.poses.push_back(makeYawPose(0.60 - kStep, 0.50, kBin));      // R: on C's line, turned
+  for (int i = 0; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(0.60 + i * kStep, 0.50, kBin));
+  }
+  s.handler->setPath(path);
+  ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+  EXPECT_TRUE(log.contains("[HANDOFF_STROKE_KEEP]")) << log.dump();
+}
+
+// Two one-step strokes in a row (reverse 1 step, forward 1 step, then a longer reverse leg):
+// each handoff keeps the next one-step stroke, so both gear changes are driven.
+TEST(PathHandlerOneStepStrokeTests, ConsecutiveOneStepStrokesAreEachKept)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_consecutive_node", 1);
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (int i = 0; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(0.40 + 0.05 * i, 0.50, 0.0));  // idx 4 = cusp C
+  }
+  const double rx = 0.60 - kStep, ry = 0.5017;
+  path.poses.push_back(makeYawPose(rx, ry, kBin));                   // idx 5 = R (reverse)
+  const double nx = rx + kStep * std::cos(2 * kBin), ny = ry + kStep * std::sin(2 * kBin);
+  path.poses.push_back(makeYawPose(nx, ny, 2 * kBin));               // idx 6 = N (forward)
+  for (int i = 1; i <= 4; ++i) {                                     // reverse leg from N
+    path.poses.push_back(makeYawPose(
+        nx - i * kStep * std::cos(3 * kBin), ny - i * kStep * std::sin(3 * kBin), 3 * kBin));
+  }
+  s.handler->setPath(path);
+  ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));      // handoff at C
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+  ASSERT_FALSE(s.handler->getInvertedPath().poses.empty());
+  EXPECT_NEAR(s.handler->getInvertedPath().poses.back().pose.position.x, rx, 1e-6);
+
+  s.handler->transformPath(makeYawPose(rx, ry, kBin, "odom"));         // handoff at R
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+  ASSERT_FALSE(s.handler->getInvertedPath().poses.empty());
+  EXPECT_NEAR(s.handler->getInvertedPath().poses.back().pose.position.x, nx, 1e-6)
+    << "the forward one-step stroke R->N is the active segment";
+
+  s.handler->transformPath(makeYawPose(nx, ny, 2 * kBin, "odom"));     // handoff at N
+  EXPECT_EQ(s.handler->getInversionLocale(), 0u) << log.dump();
+  ASSERT_FALSE(s.handler->getInvertedPath().poses.empty());
+  EXPECT_NEAR(
+    s.handler->getInvertedPath().poses.back().pose.position.x,
+    nx - 4 * kStep * std::cos(3 * kBin), 1e-6) << "then the reverse leg to the goal";
+}
+
+// A one-step stroke whose next pose is the goal: the stroke is kept, then the handoff at its
+// end keeps the 1-pose goal tail as today (retain_cusp_pose).
+TEST(PathHandlerOneStepStrokeTests, OneStepStrokeBeforeGoalPose)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_goal_node", 1);
+  auto path = makeOneStepTurningStrokePath();
+  path.poses.resize(7);  // ..., C, R, G
+  s.handler->setPath(path);
+  ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+  s.handler->transformPath(makeYawPose(0.60 - kStep, 0.5017, kBin, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 0u) << log.dump();
+  ASSERT_EQ(s.handler->getGlobalPlan().poses.size(), 2u) << "[R, G]";
+  EXPECT_NEAR(
+    s.handler->getGlobalPlan().poses.back().pose.position.x, path.poses[6].pose.position.x, 1e-6);
 }
