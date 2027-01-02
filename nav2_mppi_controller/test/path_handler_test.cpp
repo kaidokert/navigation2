@@ -12,6 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdarg>
@@ -2717,4 +2718,151 @@ TEST(PathHandlerOneStepStrokeTests, OneStepStrokeBeforeGoalPose)
   ASSERT_EQ(s.handler->getGlobalPlan().poses.size(), 2u) << "[R, G]";
   EXPECT_NEAR(
     s.handler->getGlobalPlan().poses.back().pose.position.x, path.poses[6].pose.position.x, 1e-6);
+}
+
+namespace
+{
+// Along-track distance from the robot to the stroke end R, as isWithinInversionTolerances()
+// measures it for the reverse stroke of makeOneStepTurningStrokePath(): travel yaw = R's yaw + pi.
+double alongToStrokeEnd(double x, double y)
+{
+  const double travel_yaw = kBin + M_PI;
+  return (0.60 - kStep - x) * std::cos(travel_yaw) + (0.5017 - y) * std::sin(travel_yaw);
+}
+}  // namespace
+
+// Review F1/F2 (#631 v2): walk the robot along the kept stroke C -> R in 3 mm steps. The stroke
+// must not be handed off until the robot is within the normal cusp gates of R (along-track
+// cusp_along_track_threshold 0.015 m, xy inversion_xy_tolerance 0.05 m), and must be handed off
+// at R. Once the robot is nearer R than C the segment collapses to [R]; that collapse alone must
+// not let the exhausted gate (exhausted_along_track_threshold 0.03 m) release it mid-stroke.
+// Run with the test defaults and with live-like exhausted gates (0.30 m / 0.65 rad).
+TEST(PathHandlerOneStepStrokeTests, KeptStrokeWalkedInSmallStepsIsHeldUntilItsEnd)
+{
+  const std::vector<std::vector<rclcpp::Parameter>> param_sets = {
+    {},
+    {rclcpp::Parameter("dummy.exhausted_cusp_xy_tolerance", 0.30),
+      rclcpp::Parameter("dummy.exhausted_cusp_yaw_tolerance", 0.65)}};
+  int run = 0;
+  for (const auto & extra : param_sets) {
+    LogCapture log;
+    auto s = makeStrokeHandler(
+      "one_step_walk_node_" + std::to_string(run++), 1, std::nullopt, std::nullopt, extra);
+    s.handler->setPath(makeOneStepTurningStrokePath());
+    s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+    ASSERT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+
+    const double rx = 0.60 - kStep, ry = 0.5017;
+    bool handed_off = false;
+    for (int k = 1; !handed_off; ++k) {
+      const double f = std::min(1.0, (0.003 * k) / kStep);
+      const double x = 0.60 + f * (rx - 0.60);
+      const double y = 0.50 + f * (ry - 0.50);
+      s.handler->transformPath(makeYawPose(x, y, f * kBin, "odom"));
+      handed_off = s.handler->getInversionLocale() != 2u;
+      if (handed_off) {
+        const double along = alongToStrokeEnd(x, y);
+        EXPECT_LE(along, 0.015 + 1e-9)
+          << "handed off with " << along << " m of the stroke still to drive (moved "
+          << f * kStep << " m)\n" << log.dump();
+        EXPECT_LE(std::hypot(x - rx, y - ry), 0.05) << log.dump();
+        EXPECT_EQ(s.handler->getInversionLocale(), 0u) << log.dump();
+      } else {
+        ASSERT_LT(f, 1.0) << "stroke not handed off at its end R\n" << log.dump();
+      }
+    }
+  }
+}
+
+// Review F1, second path (#631 v2): the handoff at C happened while the robot was still 2 cm
+// short of C (allowed: 2 cm <= exhausted_along_track_threshold on the consumed segment). After
+// the KEEP the robot is already nearer R than C, so the immediate rebuild collapses [C, R] to
+// [R]. The next cycle, with no motion, must not hand the stroke off (1.9 cm of it is left). A
+// robot that stopped within cusp_along_track_threshold of R's station is, by the same gate,
+// at R, and moves on.
+TEST(PathHandlerOneStepStrokeTests, KeepAfterHandoffShortOfCuspIsNotReleasedWithoutMotion)
+{
+  {
+    LogCapture log;
+    auto s = makeStrokeHandler("one_step_short_keep_node", 1);
+    s.handler->setPath(makeOneStepTurningStrokePath());
+    s.handler->transformPath(makeYawPose(0.58, 0.50, 0.0, "odom"));  // handoff at C, 2 cm short
+    ASSERT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+    ASSERT_TRUE(log.contains("[HANDOFF_STROKE_KEEP]")) << log.dump();
+    s.handler->transformPath(makeYawPose(0.58, 0.50, 0.0, "odom"));  // no motion
+    EXPECT_EQ(s.handler->getInversionLocale(), 2u)
+      << "kept stroke handed off without motion\n" << log.dump();
+    s.handler->transformPath(makeYawPose(0.58, 0.50, 0.0, "odom"));  // still no motion
+    EXPECT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+    s.handler->transformPath(makeYawPose(0.60 - kStep, 0.5017, kBin, "odom"));  // at R
+    EXPECT_EQ(s.handler->getInversionLocale(), 0u) << log.dump();
+  }
+  {
+    LogCapture log;
+    auto s = makeStrokeHandler("one_step_at_r_keep_node", 1);
+    s.handler->setPath(makeOneStepTurningStrokePath());
+    s.handler->transformPath(makeYawPose(0.5755, 0.50, 0.0, "odom"));  // 2.45 cm short of C
+    ASSERT_EQ(s.handler->getInversionLocale(), 2u) << log.dump();
+    ASSERT_LE(alongToStrokeEnd(0.5755, 0.50), 0.015);
+    s.handler->transformPath(makeYawPose(0.5755, 0.50, 0.0, "odom"));
+    EXPECT_EQ(s.handler->getInversionLocale(), 0u)
+      << "robot already at R's station within the cusp gates\n" << log.dump();
+  }
+}
+
+// Review F3 (#631 v2): flag on, a handoff into an ordinary multi-step segment is the stock cut
+// and logs no stroke line (kills a mutant that drops the "R is a cusp" dot-product gate and
+// relies on the inversion_recheck fallback).
+TEST(PathHandlerOneStepStrokeTests, FlagOnMultiStepSegmentIsStockCutWithoutStrokeLog)
+{
+  LogCapture log;
+  auto s = makeStrokeHandler("one_step_multi_node", 1);
+  nav_msgs::msg::Path path;
+  path.header.frame_id = "map";
+  for (int i = 0; i <= 4; ++i) {
+    path.poses.push_back(makeYawPose(0.40 + 0.05 * i, 0.50, 0.0));  // idx 4 = cusp C
+  }
+  for (int i = 1; i <= 5; ++i) {
+    path.poses.push_back(makeYawPose(0.60 - i * kStep, 0.50, 0.0));  // 5-step reverse leg
+  }
+  s.handler->setPath(path);
+  ASSERT_EQ(s.handler->getInversionLocale(), 5u);
+  s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+  EXPECT_EQ(s.handler->getInversionLocale(), 0u) << log.dump();
+  ASSERT_FALSE(s.handler->getGlobalPlan().poses.empty());
+  EXPECT_NEAR(s.handler->getGlobalPlan().poses.front().pose.position.x, 0.60 - kStep, 1e-6)
+    << "stock cut: the plan starts at the first pose after the cusp";
+  EXPECT_FALSE(log.contains("HANDOFF_STROKE")) << log.dump();
+}
+
+// Review F4 (#631 v2): R itself is collinear with C (no heading change, no lateral offset), so
+// only the pose after it, N, decides. N straight back on C's line with C's heading: dropped as a
+// straight stub. N turned one heading bin, or N 5 mm off C's line: kept.
+TEST(PathHandlerOneStepStrokeTests, PoseAfterStrokeEndDecidesKeepOrDrop)
+{
+  struct Case
+  {
+    const char * name;
+    double n_dy;
+    double n_yaw;
+    bool keep;
+  };
+  const Case cases[] = {
+    {"n_straight", 0.0, 0.0, false},
+    {"n_turned", 0.0, kBin, true},
+    {"n_offset", 0.005, 0.0, true}};
+  for (const auto & c : cases) {
+    LogCapture log;
+    auto s = makeStrokeHandler(std::string("one_step_n_") + c.name, 1);
+    auto path = makeOneStepStraightStubPath();  // idx 4 = C, 5 = R (collinear), 6 = N
+    path.poses[6] = makeYawPose(
+      path.poses[6].pose.position.x, path.poses[6].pose.position.y + c.n_dy, c.n_yaw);
+    s.handler->setPath(path);
+    ASSERT_EQ(s.handler->getInversionLocale(), 5u) << c.name;
+    s.handler->transformPath(makeYawPose(0.60, 0.50, 0.0, "odom"));
+    EXPECT_EQ(s.handler->getInversionLocale(), c.keep ? 2u : 0u) << c.name << "\n" << log.dump();
+    EXPECT_EQ(log.contains("[HANDOFF_STROKE_KEEP]"), c.keep) << c.name << "\n" << log.dump();
+    EXPECT_EQ(log.contains("[HANDOFF_STROKE_DROP]", "rule=straight_stub"), !c.keep)
+      << c.name << "\n" << log.dump();
+  }
 }
