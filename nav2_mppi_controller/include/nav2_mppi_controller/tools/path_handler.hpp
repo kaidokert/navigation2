@@ -272,6 +272,24 @@ protected:
   void absorbTerminalGoalSnapMicroStub();
 
   /**
+   * @brief At a handoff, decide where to cut global_plan_ when the segment after the active
+   * cusp is a one-step stroke (ros_dabbling_priv#631).
+   *
+   * A one-step stroke is global_plan_[inversion_locale_] being itself a cusp: the plan reverses
+   * at the active cusp C = [inversion_locale_ - 1], takes ONE step to R = [inversion_locale_]
+   * and reverses again at R. Cutting at inversion_locale_ (the stock prune) keeps R only as the
+   * first pose of the next segment, so no inversion is left and the stroke vanishes.
+   *
+   * With keep_one_step_strokes the cut moves back to C so the stroke [C, R] becomes the active
+   * segment, unless it is a straight back-and-forth stub (R and the pose after it within the
+   * straight-stub yaw AND lateral tolerances of C's pose), which is dropped. Every one-step
+   * stroke gets one [HANDOFF_STROKE_KEEP] or [HANDOFF_STROKE_DROP] line naming the rule.
+   *
+   * @return true to keep the stroke (cut at inversion_locale_ - 1), false to cut as before.
+   */
+  bool keepOneStepStrokeAtHandoff() const;
+
+  /**
    * @brief Update current_segment_is_reverse_ from the active segment's poses
    * before pruning reduces it to a single pose.
    */
@@ -365,6 +383,14 @@ protected:
   double progress_anchor_xy_tolerance_{-1.0};  // straight-approach progress anchor radius
   double terminal_stub_xy_tolerance_{-1.0};    // terminal goal-snap stub goal-distance cap
   double micro_cusp_xy_tolerance_{-1.0};       // segment length that counts as a micro-cusp
+  // One-step strokes at a handoff (ros_dabbling_priv#631). All GENERIC. Default off: the stock
+  // prune drops a stroke of a single plan step (now with a [HANDOFF_STROKE_DROP] log line).
+  bool keep_one_step_strokes_{false};
+  // Straight back-and-forth stub: a kept-candidate stroke whose end R and the pose after it both
+  // lie within these of the cusp's heading (rad) and heading line (m) is dropped, not driven.
+  // Numerical-straightness tolerances, far below one Smac heading bin; < 0 disables the drop.
+  double one_step_stroke_straight_yaw_tolerance_{0.01};
+  double one_step_stroke_straight_lateral_tolerance_{0.002};
   bool enforce_path_inversion_{false};
   unsigned int inversion_locale_{0u};
   bool terminal_stub_aligned_{false};

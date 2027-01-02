@@ -87,6 +87,13 @@ void PathHandler::initialize(
     getParam(progress_anchor_xy_tolerance_, "progress_anchor_xy_tolerance", -1.0);
     getParam(terminal_stub_xy_tolerance_, "terminal_stub_xy_tolerance", -1.0);
     getParam(micro_cusp_xy_tolerance_, "micro_cusp_xy_tolerance", -1.0);
+    // One-step strokes at a handoff (GENERIC, default off; ros_dabbling_priv#631).
+    getParam(keep_one_step_strokes_, "keep_one_step_strokes", false);
+    getParam(
+      one_step_stroke_straight_yaw_tolerance_, "one_step_stroke_straight_yaw_tolerance", 0.01);
+    getParam(
+      one_step_stroke_straight_lateral_tolerance_, "one_step_stroke_straight_lateral_tolerance",
+      0.002);
     handoff_yaw_relax_per_cycle_ = std::max(handoff_yaw_relax_per_cycle_, 0.0);
     handoff_yaw_relax_cap_ = std::max(
       handoff_yaw_relax_cap_, static_cast<double>(inversion_yaw_tolerance_));
@@ -322,7 +329,10 @@ nav_msgs::msg::Path PathHandler::transformPath(
         global_plan_.poses.size() > static_cast<size_t>(inversion_locale_) ?
         global_plan_.poses.size() - static_cast<size_t>(inversion_locale_) : 0u;
       const bool retain_cusp_pose = (post_cusp_poses == 1u && inversion_locale_ >= 1u);
-      const size_t prune_idx = retain_cusp_pose ?
+      // A one-step stroke after the cusp keeps the cusp pose as its first pose, as the 1-pose
+      // tail above does, so the stroke survives as [cusp, stroke end] (#631).
+      const bool keep_stroke = !retain_cusp_pose && keepOneStepStrokeAtHandoff();
+      const size_t prune_idx = (retain_cusp_pose || keep_stroke) ?
         static_cast<size_t>(inversion_locale_ - 1u) :
         static_cast<size_t>(inversion_locale_);
       prunePlan(global_plan_, global_plan_.poses.begin() + prune_idx);
@@ -337,7 +347,7 @@ nav_msgs::msg::Path PathHandler::transformPath(
         has_cusp_original_orientation_ = true;
       }
       two_pose_post_cusp_segment_ =
-        retain_cusp_pose && (global_plan_up_to_inversion_.poses.size() == 2u);
+        (retain_cusp_pose || keep_stroke) && (global_plan_up_to_inversion_.poses.size() == 2u);
       handoff_blocked_cycles_ = 0u;
       exhausted_along_track_cycles_ = 0u;
       has_last_exhausted_check_pose_ = false;
@@ -1092,6 +1102,71 @@ void PathHandler::setGoalChecker(nav2_core::GoalChecker * goal_checker)
       absorbTerminalGoalSnapMicroStub();
     }
   }
+}
+
+bool PathHandler::keepOneStepStrokeAtHandoff() const
+{
+  const auto & poses = global_plan_.poses;
+  const size_t c = static_cast<size_t>(inversion_locale_);
+  // C = poses[c - 1] (active cusp), R = poses[c] (stroke end), N = poses[c + 1].
+  if (c < 1u || c + 1u >= poses.size()) {
+    return false;
+  }
+  const auto & cp = poses[c - 1u].pose;
+  const auto & rp = poses[c].pose;
+  const auto & np = poses[c + 1u].pose;
+  // Same float dot-product rule as utils::findFirstPathInversion, so "R is a cusp" here agrees
+  // exactly with what removePosesAfterFirstInversion will find after the cut.
+  const float oa_x = rp.position.x - cp.position.x;
+  const float oa_y = rp.position.y - cp.position.y;
+  const float ab_x = np.position.x - rp.position.x;
+  const float ab_y = np.position.y - rp.position.y;
+  if ((oa_x * ab_x) + (oa_y * ab_y) >= 0.0f) {
+    return false;  // the segment after the cusp has two or more steps: stock cut keeps it
+  }
+
+  // Straight back-and-forth test, in C's frame: heading change and lateral offset of R and N.
+  const double c_yaw = tf2::getYaw(cp.orientation);
+  const double cos_c = std::cos(c_yaw);
+  const double sin_c = std::sin(c_yaw);
+  auto lateral = [&](const geometry_msgs::msg::Pose & p) {
+      return -(p.position.x - cp.position.x) * sin_c + (p.position.y - cp.position.y) * cos_c;
+    };
+  const double r_dyaw = angles::shortest_angular_distance(c_yaw, tf2::getYaw(rp.orientation));
+  const double n_dyaw = angles::shortest_angular_distance(c_yaw, tf2::getYaw(np.orientation));
+  const double r_lat = lateral(rp);
+  const double n_lat = lateral(np);
+  const double stroke_len = std::hypot(
+    rp.position.x - cp.position.x, rp.position.y - cp.position.y);
+  const double max_dyaw = std::max(std::fabs(r_dyaw), std::fabs(n_dyaw));
+  const double max_lat = std::max(std::fabs(r_lat), std::fabs(n_lat));
+
+  const char * rule = nullptr;
+  if (!keep_one_step_strokes_) {
+    rule = "keep_one_step_strokes_off";
+  } else if (max_dyaw <= one_step_stroke_straight_yaw_tolerance_ &&
+    max_lat <= one_step_stroke_straight_lateral_tolerance_)
+  {
+    rule = "straight_stub";
+  }
+  // Called after the handoff incremented cusp_index_: the stroke runs from cusp N-1 to cusp N
+  // ([CUSP_PLAN] numbering).
+  const unsigned int from_cusp = cusp_index_ > 0u ? cusp_index_ - 1u : 0u;
+  if (rule != nullptr) {
+    RCLCPP_INFO(logger_,
+      "[HANDOFF_STROKE_DROP] cusps=%u->%u one-step stroke (%.3f,%.3f)->(%.3f,%.3f) "
+      "len=%.3fm dyaw=%.3frad lat=%.4fm rule=%s (straight tol yaw=%.3frad lat=%.4fm)",
+      from_cusp, cusp_index_, cp.position.x, cp.position.y, rp.position.x, rp.position.y,
+      stroke_len, max_dyaw, max_lat, rule, one_step_stroke_straight_yaw_tolerance_,
+      one_step_stroke_straight_lateral_tolerance_);
+    return false;
+  }
+  RCLCPP_INFO(logger_,
+    "[HANDOFF_STROKE_KEEP] cusps=%u->%u one-step stroke (%.3f,%.3f)->(%.3f,%.3f) "
+    "len=%.3fm dyaw=%.3frad lat=%.4fm rule=keep_one_step_strokes",
+    from_cusp, cusp_index_, cp.position.x, cp.position.y, rp.position.x, rp.position.y,
+    stroke_len, max_dyaw, max_lat);
+  return true;
 }
 
 void PathHandler::absorbTerminalGoalSnapMicroStub()
